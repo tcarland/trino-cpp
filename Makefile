@@ -3,12 +3,12 @@
 # Date:   2026-07-03
 
 TCMAKE_BUILD  := ../tcmake/bin/tcmake_build.sh
-TCMAKE_PREFIX ?= $(TCAMAKE_PREFIX)
+TCMAKE_PREFIX ?= $(TCMAKE_PREFIX)
 RSYNC         := rsync -av
 MKDIR         := mkdir -p
 
-ifeq ($(TCAMAKE_PREFIX),)
-	export TCAMAKE_PREFIX := .
+ifeq ($(TCMAKE_PREFIX),)
+	export TCMAKE_PREFIX := .
 endif
 
 
@@ -28,9 +28,9 @@ install:
 ifdef TCMAKE_PREFIX
 	$(MKDIR) $(TCMAKE_PREFIX)/include/trinoquery
 	$(MKDIR) $(TCMAKE_PREFIX)/lib
-	$(RSYNC) build/bin/ $(TCAMAKE_PREFIX)/bin/
-	$(RSYNC) include/ $(TCAMAKE_PREFIX)/include/trinoquery/
-	$(RSYNC) build/lib/ $(TCAMAKE_PREFIX)/lib/
+	$(RSYNC) build/bin/ $(TCMAKE_PREFIX)/bin/
+	$(RSYNC) include/ $(TCMAKE_PREFIX)/include/trinoquery/
+	$(RSYNC) build/lib/ $(TCMAKE_PREFIX)/lib/
 	@echo
 endif
 
