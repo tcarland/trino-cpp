@@ -1,4 +1,4 @@
-FROM ghcr.io/tcarland/tcalibcore:v26.12.05
+FROM ghcr.io/tcarland/tcalibcore:v26.12.18
 
 ENV TCMAKE_PROJECT=/opt
 ENV TCMAKE_HOME=/opt/tcmake
