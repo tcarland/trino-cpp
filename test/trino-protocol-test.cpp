@@ -25,7 +25,9 @@ using trino::detail::SessionUpdate;
 using trino::detail::applyHeader;
 using trino::detail::applyPage;
 using trino::detail::collectHeaderLine;
+using trino::detail::isValidSessionName;
 using trino::detail::parsePage;
+using trino::detail::stripTrailingSemicolon;
 using trino::detail::urlDecode;
 using trino::detail::urlEncode;
 
@@ -576,6 +578,41 @@ testApplyHeader()
     CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Set-Session:"));
     CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Clear-Session:  "));
     CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Set-Session: p=%zz"));
+    CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Set-Session: a,b=1"));
+    CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Set-Session: a b=1"));
+    CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Clear-Session: a;b"));
+}
+
+
+static void
+testSessionNames()
+{
+    CHECK(isValidSessionName("query_max_run_time"));
+    CHECK(isValidSessionName("hive.compression_codec"));
+    CHECK(isValidSessionName("A1"));
+    CHECK(! isValidSessionName(""));
+    CHECK(! isValidSessionName("a b"));
+    CHECK(! isValidSessionName("a=b"));
+    CHECK(! isValidSessionName("a,b"));
+    CHECK(! isValidSessionName("a\r\nX-Evil: 1"));
+    CHECK(! isValidSessionName("caf\xC3\xA9"));
+}
+
+
+static void
+testStripSemicolon()
+{
+    CHECK(stripTrailingSemicolon("SELECT 1") == "SELECT 1");
+    CHECK(stripTrailingSemicolon("SELECT 1;") == "SELECT 1");
+    CHECK(stripTrailingSemicolon("SELECT 1 ;\n") == "SELECT 1");
+    CHECK(stripTrailingSemicolon("SELECT 1\n\t ") == "SELECT 1");
+    CHECK(stripTrailingSemicolon("SELECT 1;;") == "SELECT 1;");     // only one is removed
+    CHECK(stripTrailingSemicolon("SELECT ';'") == "SELECT ';'");
+    CHECK(stripTrailingSemicolon("  SELECT 1;") == "  SELECT 1");   // leading text untouched
+    CHECK(stripTrailingSemicolon(";").empty());
+    CHECK(stripTrailingSemicolon("  ; ").empty());
+    CHECK(stripTrailingSemicolon("").empty());
+    CHECK(stripTrailingSemicolon(" \n").empty());
 }
 
 
@@ -622,6 +659,8 @@ main()
     testHeaderLines();
     testApplyHeader();
     testUrlCoding();
+    testSessionNames();
+    testStripSemicolon();
 
     std::cout << (g_checks - g_failures) << "/" << g_checks << " checks passed\n";
     return g_failures == 0 ? 0 : 1;

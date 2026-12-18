@@ -321,16 +321,18 @@ applyHeader ( SessionUpdate & update, const std::string & line )
         const std::string val  = ( eq == std::string::npos )
                                ? std::string() : urlDecode(trim(value.substr(eq + 1)));
 
-        if ( prop.empty() )
-            throw ProtocolException("Trino response: X-Trino-Set-Session has no property name");
+        if ( ! isValidSessionName(prop) )
+            throw ProtocolException("Trino response: X-Trino-Set-Session has an invalid property name '" +
+                                    prop + "'");
 
         eraseValue(update.clearSession, prop);
         update.setSession[prop] = val;
     }
     else if ( name == "x-trino-clear-session" )
     {
-        if ( value.empty() )
-            throw ProtocolException("Trino response: X-Trino-Clear-Session has no property name");
+        if ( ! isValidSessionName(value) )
+            throw ProtocolException("Trino response: X-Trino-Clear-Session has an invalid property name '" +
+                                    value + "'");
 
         update.setSession.erase(value);
         eraseValue(update.clearSession, value);
@@ -409,6 +411,46 @@ urlDecode ( const std::string & s )
     }
 
     return out;
+}
+
+
+std::string
+stripTrailingSemicolon ( const std::string & sql )
+{
+    const char * ws  = " \t\r\n\f\v";
+    size_t       end = sql.find_last_not_of(ws);
+
+    if ( end == std::string::npos )
+        return {};
+
+    if ( sql[end] == ';' )
+    {
+        if ( end == 0 )
+            return {};
+        end = sql.find_last_not_of(ws, end - 1);
+        if ( end == std::string::npos )
+            return {};
+    }
+
+    return sql.substr(0, end + 1);
+}
+
+
+bool
+isValidSessionName ( const std::string & name )
+{
+    if ( name.empty() )
+        return false;
+
+    for ( const char c : name )
+    {
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                     || (c >= '0' && c <= '9') || c == '_' || c == '.';
+        if ( ! ok )
+            return false;
+    }
+
+    return true;
 }
 
 Page

@@ -416,9 +416,23 @@ ASan/UBSan.
    - Only `X-Trino-*` headers are looked at. The `X-Presto-*` names sent
      by servers configured with an alternate header name aren't
      supported.
-3. In `runQuery()`: apply `USE` and session changes, send
+3. ~~In `runQuery()`: apply `USE` and session changes, send
    `X-Trino-Session`, throw on unsupported headers, and strip the
-   trailing `;`. Add the session accessors and setters.
+   trailing `;`. Add the session accessors and setters.~~ Done. Details:
+   - Supported changes from a statement are applied before the
+     `ProtocolException` for unsupported ones is thrown.
+   - `applyHeader()` rejects any server-sent property name that fails
+     `isValidSessionName()`, not just empty ones, because those names are
+     sent back in our request headers.
+   - `stripTrailingSemicolon()` and `isValidSessionName()` are `detail::`
+     functions with unit tests.
+   - Verified end to end against a throwaway fake coordinator:
+     - `USE` and `SET` / `RESET SESSION` are applied, and the encoded
+       `X-Trino-Session` headers reach the server;
+     - no change is applied after a failure or an early stop;
+     - a header on a later page is applied, including through `select()`;
+     - `START TRANSACTION` throws;
+     - a trailing `;` is stripped.
 4. Add `ExecuteResult` and `execute()`, plus the unit tests on recorded
    pages.
 5. Update the CLI's `printTable()` (§5.6).

@@ -64,8 +64,9 @@ struct SessionUpdate {
   * property overrides an earlier one.
   *
   * @throws ProtocolException for an X-Trino-Set-Session or
-  *         X-Trino-Clear-Session header with an empty property name, or a
-  *         malformed %-escape in a session value.
+  *         X-Trino-Clear-Session header whose property name isn't valid
+  *         (see isValidSessionName()), or a malformed %-escape in a
+  *         session value.
  **/
 void  applyHeader ( SessionUpdate & update, const std::string & line );
 
@@ -81,6 +82,18 @@ std::string  urlEncode ( const std::string & s );
   * @throws ProtocolException on a truncated or non-hex escape.
  **/
 std::string  urlDecode ( const std::string & s );
+
+
+/** Remove trailing whitespace, then at most one trailing ';', then any
+  * whitespace before it. Trino rejects a statement ending in ';'.
+ **/
+std::string  stripTrailingSemicolon ( const std::string & sql );
+
+
+/** True if `name` is a valid session property name: one or more of
+  * [A-Za-z0-9_.] (catalog properties are "catalog.property").
+ **/
+bool  isValidSessionName ( const std::string & name );
 
 /** One parsed response page from /v1/statement or a nextUri. **/
 struct Page {

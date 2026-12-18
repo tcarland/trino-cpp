@@ -306,6 +306,11 @@ Client::submitQuery ( const std::string & sql ) const
     hdrs.add("Content-Type: text/plain");
     hdrs.add("Accept: application/json");
 
+    // Names are validated on the way in, and values are URL-encoded, so
+    // neither can break out of the header.
+    for ( const auto & prop : session_ )
+        hdrs.add("X-Trino-Session: " + prop.first + "=" + detail::urlEncode(prop.second));
+
     const std::string url = uri_ + "/v1/statement";
     detail::HttpResponse response;
 
@@ -402,26 +407,71 @@ Client::fetchNext ( const std::string & nextUri ) const
 
 /** Submit the SQL and follow nextUri until the last page or until the
   * handler returns false. Throws QueryException on a Trino query error.
+  *
+  * A trailing ';' is stripped before submitting. Client-state changes the
+  * server sends in response headers (USE, SET SESSION, RESET SESSION) are
+  * collected over every page and applied only once the statement has
+  * finished successfully; nothing is applied if it fails or the handler
+  * stops early.
+  *
+  * @throws ProtocolException after a successful statement whose state
+  *         change this client can't apply yet (PREPARE, START TRANSACTION,
+  *         SET ROLE, ...). Supported changes from the same statement are
+  *         still applied.
  **/
 void
 Client::runQuery ( const std::string & sql, bool withRows,
-                   const PageHandler & onPage ) const
+                   const PageHandler & onPage )
 {
-    detail::HttpResponse response = submitQuery(sql);
+    detail::SessionUpdate update;
+    detail::HttpResponse  response = submitQuery(detail::stripTrailingSemicolon(sql));
+    std::string           queryId;
 
     while ( true )
     {
         // Throws QueryException if the page reports a failed query.
         detail::Page page = detail::parsePage(response.body, withRows);
 
+        if ( ! page.queryId.empty() )
+            queryId = page.queryId;
+
+        for ( const auto & line : response.headers )
+            detail::applyHeader(update, line);
+
+        // Stopped early: the statement may not have completed, so its
+        // state changes are not applied.
         if ( ! onPage(response.body, page) )
             return;
 
         // An absent or null nextUri means the coordinator has no more pages.
         if ( page.nextUri.empty() )
-            return;
+            break;
 
         response = fetchNext(page.nextUri);
+    }
+
+    if ( update.empty() )
+        return;
+
+    if ( update.setCatalog )
+        catalog_ = *update.setCatalog;
+    if ( update.setSchema )
+        schema_ = *update.setSchema;
+
+    for ( const auto & name : update.clearSession )
+        session_.erase(name);
+    for ( const auto & prop : update.setSession )
+        session_[prop.first] = prop.second;
+
+    if ( ! update.unsupported.empty() )
+    {
+        std::string names;
+        for ( const auto & name : update.unsupported )
+            names += ( names.empty() ? "" : ", " ) + name;
+
+        throw ProtocolException("Statement succeeded on the server (query " + queryId +
+                                "), but this client can't apply the state change it "
+                                "returned (" + names + "); the change has no effect");
     }
 }
 
@@ -528,6 +578,37 @@ Client::select ( const std::string & sql )
 
     output += ']';
     return output;
+}
+
+
+/**
+  * Set a session property for every following statement; same effect as
+  * SET SESSION name = 'value', without a round trip. Trino validates the
+  * property when the next statement is submitted and fails that statement
+  * if the name or value is invalid.
+  *
+  * @param name   Property name, e.g. "query_max_run_time" or
+  *               "hive.compression_codec".
+  * @param value  Property value as text, e.g. "10m", "true", "ZSTD".
+  * @throws std::invalid_argument if `name` isn't made of [A-Za-z0-9_.].
+ **/
+void
+Client::setSessionProperty ( const std::string & name, const std::string & value )
+{
+    if ( ! detail::isValidSessionName(name) )
+        throw std::invalid_argument("Invalid session property name: '" + name + "'");
+
+    session_[name] = value;
+}
+
+
+/** Remove a session property; same effect as RESET SESSION name. No-op
+  * if the property isn't set.
+ **/
+void
+Client::resetSessionProperty ( const std::string & name )
+{
+    session_.erase(name);
 }
 
 } // namespace trino
