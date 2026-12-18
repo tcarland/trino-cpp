@@ -12,22 +12,29 @@ implementation.
 
 | API | Behavior |
 |---|---|
-| `Client::Version` | Static library version string (`"0.3.0"`, hand-synced with `CMakeLists.txt`). |
+| `Client::Version` | Static library version string (`"0.4.0"`, hand-synced with `CMakeLists.txt`). |
 | `query(sql)` | Runs a statement and returns a parsed `QueryResult` (columns, rows of `Value`, update type/count). |
 | `query(sql, handler)` | Same, but streams rows to a `RowHandler` instead of holding them in memory. |
+| `execute(sql)` | Runs a DML/DDL statement to completion and returns an `ExecuteResult` (queryId, update type, optional count). |
 | `selectAll(table, limit)` | Builds `SELECT * FROM <table> [LIMIT n]` and calls `select()`. |
 | `select(sql)` | Returns all raw response pages joined into one JSON array string (renamed from `Select()`). |
+| `catalog()`, `schema()`, `sessionProperties()` | Current session state, updated by `USE` / `SET SESSION` / `RESET SESSION`. |
+| `setSessionProperty()`, `resetSessionProperty()` | Change session properties without running SQL. |
 
-All methods throw `QueryException` when Trino reports a query error.
+All methods throw `QueryException` when Trino reports a query error,
+strip a trailing `;`, and apply `USE` / `SET SESSION` / `RESET SESSION`.
+Other state-changing statements (`PREPARE`, transactions, `SET ROLE`, ...)
+throw `ProtocolException`.
 
 Transport details:
 - A new CURL handle is created for every request.
 - HTTP 503 is retried in `fetchNext()` up to 60 times at 100 ms intervals (about 6 s), then the query fails.
 - No connect or request timeouts are set.
 - Basic auth is used when a password is provided.
+- Response headers are captured, and session properties are sent as `X-Trino-Session`.
 
-Not supported yet: parameter binding, DML/DDL helpers, bulk writes,
-cancellation, and session properties.
+Not supported yet: parameter binding and prepared statements, bulk
+writes, transactions, cancellation, and timeouts.
 
 ---
 
@@ -100,7 +107,10 @@ item also depends on parsing responses.
 instead of a result set. Bulk insert (item 4) builds on this. `QueryResult`
 already captures `updateType` and `updateCount` (item 1).
 
-**Status: in progress for 0.4.0.**
+**Status: implemented** for 0.4.0 (branch `tca040`, not yet tagged).
+Remaining before release: the integration checklist against a real Trino
+server ([design §7](docs/design-execute.md#7-testing), rollout step 6),
+which also covers item 1's outstanding real-server run.
 
 **Design doc:** [`design-execute.md`](docs/design-execute.md). It also covers
 capturing response headers so that `USE` and `SET SESSION` / `RESET

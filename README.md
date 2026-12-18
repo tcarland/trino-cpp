@@ -115,9 +115,10 @@ Sample output:
 20 row(s)
 ```
 
-SQL NULLs print as `NULL`. Statements without a result set print their
-update type and count, e.g. `INSERT: 3 row(s)`. If Trino reports a query
-error, the CLI prints it and exits with status 1:
+SQL NULLs print as `NULL`. Statements that change data or schema print
+their update type and, when Trino reports one, the row count, e.g.
+`INSERT: 3 row(s)` or `CREATE TABLE`. A trailing `;` is accepted. If
+Trino reports a query error, the CLI prints it and exits with status 1:
 ```
 Query failed: TABLE_NOT_FOUND: line 1:15: Table 'tpch.tiny.nope' does not exist (query 20261218_000000_00001_abcde, line 1:15)
 ```
@@ -152,10 +153,24 @@ sequenceDiagram
 | Header | Purpose |
 |---|---|
 | `X-Trino-User` | User identity (required) |
-| `X-Trino-Catalog` | Default catalog for the session |
-| `X-Trino-Schema` | Default schema for the session |
+| `X-Trino-Catalog` | Current catalog (constructor value, updated by `USE`) |
+| `X-Trino-Schema` | Current schema (constructor value, updated by `USE`) |
+| `X-Trino-Session` | One per session property, `name=value` with the value URL-encoded |
 | `Content-Type: text/plain` | Marks the POST body as a raw SQL string |
 | `Accept: application/json` | Requests JSON responses |
+
+### Response headers used
+
+Trino keeps no session state between requests. Statements such as `USE`
+and `SET SESSION` reply with headers asking the client to change what it
+sends on later requests. The client applies these once the statement
+finishes successfully:
+
+| Header | Statement | Effect |
+|---|---|---|
+| `X-Trino-Set-Catalog`, `X-Trino-Set-Schema` | `USE` | Updates `catalog()` / `schema()` |
+| `X-Trino-Set-Session`, `X-Trino-Clear-Session` | `SET SESSION`, `RESET SESSION` | Updates `sessionProperties()` |
+| `X-Trino-Added-Prepare`, `X-Trino-Started-Transaction-Id`, `X-Trino-Set-Role`, ... | `PREPARE`, `START TRANSACTION`, `SET ROLE`, ... | Not supported yet: throws `ProtocolException` |
 
 ### Response fields used
 
@@ -182,8 +197,8 @@ trino-cpp/
 │   └── trino-query.h          # Public API: Client, QueryResult, Value, exceptions
 ├── src/
 │   ├── trino-query.cpp        # REST transport, paging, public API implementation
-│   ├── trino-protocol.h       # Internal: response page parsing (not installed)
-│   ├── trino-protocol.cpp     # Internal: tcajson-based page parser
+│   ├── trino-protocol.h       # Internal: page and header parsing (not installed)
+│   ├── trino-protocol.cpp     # Internal: tcajson-based parser, session headers, URL coding
 │   └── main.cpp               # trinoquery CLI / table printer
 └── test/
     └── trino-protocol-test.cpp  # Unit tests on recorded responses (make test)
@@ -262,13 +277,63 @@ trino::QueryResult meta = client.query("SELECT * FROM lineitem",
 Stopping early does not cancel the query on the server; Trino abandons it
 once the client stops polling.
 
+#### DML and DDL
+
+Use `execute()` for statements that change data or schema (`INSERT`,
+`UPDATE`, `DELETE`, `MERGE`, `CREATE`, `DROP`, `ALTER`, ...). It always
+runs the statement to completion and returns its outcome instead of a
+result set:
+
+```cpp
+trino::ExecuteResult r = client.execute("INSERT INTO memory.default.t VALUES (1, 'a'), (2, 'b')");
+
+// r.queryId     -> Trino query ID
+// r.updateType  -> "INSERT", "DELETE", "CREATE TABLE", ... (nullopt for a SELECT)
+// r.updateCount -> rows affected, when the connector reports it
+if ( r.updateCount )
+    std::cout << *r.updateCount << " row(s) inserted\n";
+```
+
+`updateCount` is optional and never defaults to 0. DDL never reports a
+count, and some connectors don't report one for `DELETE` / `UPDATE`.
+
+#### Session state
+
+Every method (`query()`, `execute()`, `select()`) applies `USE`,
+`SET SESSION` and `RESET SESSION` to the client once the statement
+succeeds, and sends the state with later statements:
+
+```cpp
+client.execute("USE tpch.tiny");
+client.execute("SET SESSION query_max_run_time = '10m'");
+
+client.catalog();             // "tpch"
+client.schema();              // "tiny"
+client.sessionProperties();   // { "query_max_run_time": "10m" }
+
+// The same without a round trip. Names must be [A-Za-z0-9_.]; Trino
+// validates the property when the next statement is submitted.
+client.setSessionProperty("hive.compression_codec", "ZSTD");
+client.resetSessionProperty("query_max_run_time");
+```
+
+Statements that need client state this library doesn't carry yet
+(`PREPARE`, `DEALLOCATE PREPARE`, `START TRANSACTION`, `COMMIT`,
+`ROLLBACK`, `SET ROLE`, `SET PATH`, `SET SESSION AUTHORIZATION`) throw
+`trino::ProtocolException` after they complete, rather than appearing to
+succeed while having no effect. Any `USE` or session change returned
+by the same statement is still applied.
+
+A single trailing `;` (plus surrounding whitespace) is stripped from every
+statement before it is sent, since Trino rejects it.
+
 #### Exceptions
 
 | Exception | Raised when |
 |---|---|
 | `trino::TrinoException` | Base class; thrown directly on libcurl or HTTP failure. |
 | `trino::QueryException` | Trino reported the query failed (syntax error, missing table, permission denied, ...). |
-| `trino::ProtocolException` | A response couldn't be understood (invalid JSON, bad field, row/column mismatch). |
+| `trino::ProtocolException` | A response couldn't be understood (invalid JSON, bad field, row/column mismatch), or a statement changed client state that isn't supported yet. |
 | `trino::ValueError` | A `Value` couldn't be converted to the requested type. |
 
 #### Raw JSON

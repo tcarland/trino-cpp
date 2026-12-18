@@ -5,8 +5,8 @@ Roadmap item 2 ([`roadmap.md`](../roadmap.md)). Builds on item 1
 
 | | |
 |---|---|
-| Status | Approved; implementation in progress (see [§8 Rollout](#8-rollout)) |
-| Target version | 0.4.0 (branch `tca040`; 0.3.0 is tagged) |
+| Status | Implemented (rollout steps 1-5 and 7). Step 6, the real-server integration run, is still open |
+| Target version | 0.4.0 (branch `tca040`; `CMakeLists.txt` and `Client::Version` bumped) |
 | Requires | Item 1 (`runQuery()`, `detail::parsePage()`, `QueryResult::updateType` / `updateCount`) |
 
 ---
@@ -450,10 +450,12 @@ ASan/UBSan.
    `CREATE TABLE`, `DELETE` (no count), a normal `SELECT` table, and `-j`
    unchanged.
 6. Run the integration checklist (§7) against a real Trino, which also
-   covers item 1's outstanding integration run.
-7. Update the README (an `execute()` example, `USE` / `SET SESSION`
+   covers item 1's outstanding integration run. **Open:** deferred, and
+   the gate for tagging `v0.4.0`. Every §3 row marked **verify** is still
+   unconfirmed.
+7. ~~Update the README (an `execute()` example, `USE` / `SET SESSION`
    behavior, and the unsupported-statement note), the roadmap, and bump
-   the version to 0.4.0.
+   the version to 0.4.0.~~ Done.
 
 ## 9. Decisions
 
