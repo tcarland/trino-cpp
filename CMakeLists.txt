@@ -97,3 +97,12 @@ tcmake_add_executable(trino-protocol-test
     LIBS      trino-query
 )
 add_test(NAME trino-protocol-test COMMAND trino-protocol-test)
+
+# Opt-in: needs a live coordinator (TRINO_URI etc., see the source header).
+# Exits 77 when TRINO_URI is unset, which ctest reports as skipped.
+tcmake_add_executable(trino-integration-test
+    SOURCES  test/trino-integration-test.cpp
+    LIBS     trino-query
+)
+add_test(NAME trino-integration-test COMMAND trino-integration-test)
+set_tests_properties(trino-integration-test PROPERTIES SKIP_RETURN_CODE 77)
