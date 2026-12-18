@@ -346,6 +346,84 @@ testWithoutRows()
 }
 
 
+/** Process pages the way Client::execute() does: rows are not converted. **/
+static QueryResult
+collectMeta ( const std::vector<std::string> & bodies )
+{
+    QueryResult result;
+    for ( const auto & body : bodies )
+    {
+        Page page = parsePage(body, false);
+        CHECK(applyPage(result, page, nullptr));
+    }
+    return result;
+}
+
+
+static void
+testExecutePages()
+{
+    // INSERT: the count arrives on a later page than the first.
+    QueryResult r = collectMeta({
+        R"J({ "id": "qi", "nextUri": "http://h/1", "stats": { "state": "QUEUED" } })J",
+        R"J({ "id": "qi", "nextUri": "http://h/2", "updateType": "INSERT",
+             "columns": [ { "name": "rows", "type": "bigint" } ] })J",
+        R"J({ "id": "qi", "updateType": "INSERT",
+             "columns": [ { "name": "rows", "type": "bigint" } ],
+             "data": [ [2] ], "updateCount": 2 })J" });
+    CHECK(r.queryId == "qi");
+    CHECK(r.updateType && *r.updateType == "INSERT");
+    CHECK(r.updateCount && *r.updateCount == 2);
+    CHECK(r.rows.empty());
+
+    // DELETE whose connector can't count rows: no updateCount, not zero.
+    r = collectMeta({
+        R"J({ "id": "qd", "updateType": "DELETE",
+             "columns": [ { "name": "rows", "type": "bigint" } ],
+             "data": [ [null] ] })J" });
+    CHECK(r.updateType && *r.updateType == "DELETE");
+    CHECK(! r.updateCount.has_value());
+
+    // DELETE that matched nothing: a real zero.
+    r = collectMeta({
+        R"J({ "id": "qz", "updateType": "DELETE",
+             "columns": [ { "name": "rows", "type": "bigint" } ],
+             "data": [ [0] ], "updateCount": 0 })J" });
+    CHECK(r.updateCount && *r.updateCount == 0);
+
+    // DDL: placeholder result column, no count.
+    r = collectMeta({
+        R"J({ "id": "qc", "nextUri": "http://h/1" })J",
+        R"J({ "id": "qc", "updateType": "CREATE TABLE",
+             "columns": [ { "name": "result", "type": "boolean" } ],
+             "data": [ [true] ] })J" });
+    CHECK(r.updateType && *r.updateType == "CREATE TABLE");
+    CHECK(! r.updateCount.has_value());
+
+    // A SELECT run through execute(): rows drained, no update type.
+    r = collectMeta({
+        R"J({ "id": "qs", "nextUri": "http://h/1",
+             "columns": [ { "name": "a", "type": "integer" } ],
+             "data": [ [1], [2] ] })J",
+        R"J({ "id": "qs", "data": [ [3] ] })J" });
+    CHECK(! r.updateType.has_value());
+    CHECK(! r.updateCount.has_value());
+    CHECK(r.rows.empty());
+
+    // Counts beyond 2^53 are exact.
+    r = collectMeta({
+        R"J({ "id": "qb", "updateType": "INSERT",
+             "updateCount": 9223372036854775807 })J" });
+    CHECK(r.updateCount && *r.updateCount == std::numeric_limits<int64_t>::max());
+
+    // A failed write still throws with withRows = false.
+    CHECK_THROWS(QueryException, collectMeta({
+        R"J({ "id": "qf", "nextUri": "http://h/1" })J",
+        R"J({ "id": "qf", "error": { "message": "Insert query has mismatched column types",
+             "errorCode": 58, "errorName": "TYPE_MISMATCH", "errorType": "USER_ERROR" } })J" }));
+}
+
+
 static void
 testRowHandler()
 {
@@ -654,6 +732,7 @@ main()
     testQueryErrors();
     testProtocolErrors();
     testWithoutRows();
+    testExecutePages();
     testRowHandler();
     testValueConversions();
     testHeaderLines();

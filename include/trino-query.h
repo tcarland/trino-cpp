@@ -127,6 +127,14 @@ struct QueryResult {
 };
 
 
+/** The outcome of a statement run with Client::execute(). **/
+struct ExecuteResult {
+    std::string                  queryId;
+    std::optional<std::string>   updateType;   // e.g. "INSERT", "CREATE TABLE"; nullopt for queries
+    std::optional<int64_t>       updateCount;  // rows affected, when the connector reports it
+};
+
+
 /** Streaming row callback: called once per row, in order. Return false to
   * stop reading further rows.
  **/
@@ -172,6 +180,8 @@ public:
 
     QueryResult query     ( const std::string & sql );
     QueryResult query     ( const std::string & sql, const RowHandler & handler );
+
+    ExecuteResult  execute ( const std::string & sql );
 
     std::string selectAll ( const std::string& table,
                             std::optional<int> limit = std::nullopt );

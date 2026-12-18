@@ -433,8 +433,17 @@ ASan/UBSan.
      - a header on a later page is applied, including through `select()`;
      - `START TRANSACTION` throws;
      - a trailing `;` is stripped.
-4. Add `ExecuteResult` and `execute()`, plus the unit tests on recorded
-   pages.
+4. ~~Add `ExecuteResult` and `execute()`, plus the unit tests on recorded
+   pages.~~ Done, as in §4.1, §4.2 and §5.1. `testExecutePages()` covers:
+   - `INSERT` with the count on a later page;
+   - `DELETE` with no count, and with a real 0;
+   - DDL with the placeholder column;
+   - a drained `SELECT`;
+   - a `BIGINT`-max count;
+   - a failed write.
+
+   Verified against a throwaway fake coordinator: every `nextUri` page
+   was fetched, and `USE` through `execute()` was applied.
 5. Update the CLI's `printTable()` (§5.6).
 6. Run the integration checklist (§7) against a real Trino, which also
    covers item 1's outstanding integration run.

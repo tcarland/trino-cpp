@@ -529,6 +529,40 @@ Client::query ( const std::string & sql, const RowHandler & handler )
 
 
 /**
+  * Execute a statement that doesn't return rows (INSERT, UPDATE, DELETE,
+  * MERGE, CREATE, DROP, ALTER, USE, SET SESSION, ...) and wait for it to
+  * finish.
+  *
+  * Every response page is consumed, so the statement always runs to
+  * completion; it only stops early if an exception is thrown. Any rows
+  * the statement returns are discarded without being converted, so use
+  * query() for SELECT, SHOW and similar statements. Running a SELECT here
+  * is allowed and returns a result with no updateType.
+  *
+  * @param sql    One SQL statement. A trailing ';' is stripped.
+  * @return       Query ID, update type, and affected-row count when the
+  *               connector reports one. A missing count is not zero.
+  * @throws QueryException    if Trino reports that the statement failed.
+  * @throws ProtocolException if a response can't be understood, or the
+  *                           statement changes session state that this
+  *                           client can't apply yet.
+  * @throws TrinoException    on transport or HTTP failure.
+ **/
+ExecuteResult
+Client::execute ( const std::string & sql )
+{
+    QueryResult meta;
+
+    runQuery(sql, false, [&meta] ( const std::string &, detail::Page & page ) {
+        detail::applyPage(meta, page, nullptr);
+        return true;
+    });
+
+    return ExecuteResult{ meta.queryId, meta.updateType, meta.updateCount };
+}
+
+
+/**
   * Execute  SELECT * FROM <table> [LIMIT <limit>].
   *
   * @param table  Fully- or partially-qualified table name.
