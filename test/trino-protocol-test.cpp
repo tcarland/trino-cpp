@@ -21,9 +21,13 @@ using trino::Row;
 using trino::Value;
 using trino::ValueError;
 using trino::detail::Page;
+using trino::detail::SessionUpdate;
+using trino::detail::applyHeader;
 using trino::detail::applyPage;
 using trino::detail::collectHeaderLine;
 using trino::detail::parsePage;
+using trino::detail::urlDecode;
+using trino::detail::urlEncode;
 
 static int  g_checks   = 0;
 static int  g_failures = 0;
@@ -486,6 +490,119 @@ testHeaderLines()
 }
 
 
+/** Fold header lines into a SessionUpdate. **/
+static SessionUpdate
+sessionFrom ( const std::vector<std::string> & lines )
+{
+    SessionUpdate update;
+    for ( const auto & line : lines )
+        applyHeader(update, line);
+    return update;
+}
+
+
+static void
+testApplyHeader()
+{
+    // Unrelated and malformed lines change nothing.
+    SessionUpdate u = sessionFrom({
+        "Content-Type: application/json",
+        "X-Trino-Something-New: 1",
+        "no colon here",
+        "" });
+    CHECK(u.empty());
+
+    // USE catalog.schema; mixed-case names, padding and a stray CR.
+    u = sessionFrom({ "x-TRINO-set-catalog:  tpch \r", "X-Trino-Set-Schema:\ttiny" });
+    CHECK(! u.empty());
+    CHECK(u.setCatalog && *u.setCatalog == "tpch");
+    CHECK(u.setSchema && *u.setSchema == "tiny");
+    CHECK(u.unsupported.empty());
+
+    // USE schema only.
+    u = sessionFrom({ "X-Trino-Set-Schema: sf1" });
+    CHECK(! u.setCatalog);
+    CHECK(u.setSchema && *u.setSchema == "sf1");
+
+    // SET SESSION: decoded values, '=' inside the value, an empty value,
+    // and a catalog-qualified name.
+    u = sessionFrom({
+        "X-Trino-Set-Session: query_max_run_time=1m",
+        "X-Trino-Set-Session: a = x%2Cy+z ",
+        "X-Trino-Set-Session: expr=k%3Dv=w",
+        "X-Trino-Set-Session: empty=",
+        "X-Trino-Set-Session: noeq",
+        "X-Trino-Set-Session: hive.compression_codec=ZSTD" });
+    CHECK(u.setSession.size() == 6);
+    CHECK(u.setSession["query_max_run_time"] == "1m");
+    CHECK(u.setSession["a"] == "x,y z");
+    CHECK(u.setSession["expr"] == "k=v=w");
+    CHECK(u.setSession["empty"].empty());
+    CHECK(u.setSession["noeq"].empty());
+    CHECK(u.setSession["hive.compression_codec"] == "ZSTD");
+    CHECK(u.clearSession.empty());
+
+    // RESET SESSION, and the later of set/clear wins.
+    u = sessionFrom({
+        "X-Trino-Set-Session: p=1",
+        "X-Trino-Clear-Session: p",
+        "X-Trino-Clear-Session: q",
+        "X-Trino-Clear-Session: q",
+        "X-Trino-Set-Session: q=2" });
+    CHECK(u.setSession.size() == 1);
+    CHECK(u.setSession["q"] == "2");
+    CHECK(u.clearSession.size() == 1);
+    CHECK(u.clearSession[0] == "p");
+
+    // Unsupported state headers are recorded once each, by canonical name.
+    u = sessionFrom({
+        "x-trino-started-transaction-id: abc",
+        "X-Trino-Added-Prepare: s1=SELECT+1",
+        "X-Trino-Added-Prepare: s2=SELECT+2",
+        "X-Trino-Set-Role: hive=ROLE{admin}",
+        "X-Trino-Set-Path: a.b",
+        "X-Trino-Set-Authorization-User: bob",
+        "X-Trino-Reset-Authorization-User: true",
+        "X-Trino-Deallocated-Prepare: s1",
+        "X-Trino-Clear-Transaction-Id: true" });
+    CHECK(u.unsupported.size() == 8);
+    CHECK(u.unsupported[0] == "X-Trino-Started-Transaction-Id");
+    CHECK(u.unsupported[1] == "X-Trino-Added-Prepare");
+    CHECK(! u.empty());
+
+    // Bad session headers.
+    SessionUpdate bad;
+    CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Set-Session: =v"));
+    CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Set-Session:"));
+    CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Clear-Session:  "));
+    CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Set-Session: p=%zz"));
+}
+
+
+static void
+testUrlCoding()
+{
+    CHECK(urlEncode("").empty());
+    CHECK(urlEncode("AZaz09-_.*") == "AZaz09-_.*");
+    CHECK(urlEncode("a b,c=d+e%f") == "a%20b%2Cc%3Dd%2Be%25f");
+    CHECK(urlEncode("caf\xC3\xA9") == "caf%C3%A9");
+    CHECK(urlEncode("\r\n") == "%0D%0A");     // can't break out of the header
+
+    CHECK(urlDecode("").empty());
+    CHECK(urlDecode("a+b%20c") == "a b c");
+    CHECK(urlDecode("%2c%2C") == ",,");
+    CHECK(urlDecode("caf%C3%A9") == "caf\xC3\xA9");
+
+    const std::string tricky = "x = 'a,b' + 100% \xE2\x82\xAC\t/?&#";
+    CHECK(urlDecode(urlEncode(tricky)) == tricky);
+
+    CHECK_THROWS(ProtocolException, urlDecode("%"));
+    CHECK_THROWS(ProtocolException, urlDecode("abc%4"));
+    CHECK_THROWS(ProtocolException, urlDecode("%G1"));
+    CHECK_THROWS(ProtocolException, urlDecode("%1G"));
+}
+
+
 // ----------------------------------------------------------------------
 
 int
@@ -503,6 +620,8 @@ main()
     testRowHandler();
     testValueConversions();
     testHeaderLines();
+    testApplyHeader();
+    testUrlCoding();
 
     std::cout << (g_checks - g_failures) << "/" << g_checks << " checks passed\n";
     return g_failures == 0 ? 0 : 1;

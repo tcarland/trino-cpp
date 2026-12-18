@@ -11,6 +11,7 @@
 #include "trino-query.h"
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -38,6 +39,48 @@ struct HttpResponse {
  **/
 void  collectHeaderLine ( std::vector<std::string> & headers,
                           const std::string        & line );
+
+
+/** Client-state changes requested by the server via response headers,
+  * accumulated over every page of one statement.
+ **/
+struct SessionUpdate {
+    std::optional<std::string>          setCatalog;      // X-Trino-Set-Catalog
+    std::optional<std::string>          setSchema;       // X-Trino-Set-Schema
+    std::map<std::string, std::string>  setSession;      // X-Trino-Set-Session (values decoded)
+    std::vector<std::string>            clearSession;    // X-Trino-Clear-Session
+    std::vector<std::string>            unsupported;     // canonical names of other state headers seen
+
+    /** True if the server asked for no client-state change at all. **/
+    bool  empty() const;
+};
+
+
+/** Fold one "Name: value" header line into `update`.
+  *
+  * Header names are matched case-insensitively, and names and values are
+  * trimmed of spaces, tabs and a stray CR. Lines without a ':' and
+  * unrelated headers are ignored. A later set or clear of the same session
+  * property overrides an earlier one.
+  *
+  * @throws ProtocolException for an X-Trino-Set-Session or
+  *         X-Trino-Clear-Session header with an empty property name, or a
+  *         malformed %-escape in a session value.
+ **/
+void  applyHeader ( SessionUpdate & update, const std::string & line );
+
+
+/** Percent-encode `s` the way Java's URLEncoder does for the characters
+  * it keeps: A-Z a-z 0-9 - _ . * pass through, every other byte becomes
+  * %XX (uppercase hex). Spaces are written as %20, not '+'.
+ **/
+std::string  urlEncode ( const std::string & s );
+
+
+/** Decode %XX escapes (either hex case) and '+' (as a space).
+  * @throws ProtocolException on a truncated or non-hex escape.
+ **/
+std::string  urlDecode ( const std::string & s );
 
 /** One parsed response page from /v1/statement or a nextUri. **/
 struct Page {

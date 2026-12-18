@@ -404,8 +404,18 @@ ASan/UBSan.
    to `submitQuery()` / `fetchNext()`.~~ Done. The header callback
    returns 0 (aborting the transfer) instead of letting an exception
    cross libcurl's C frames.
-2. Add `detail::SessionUpdate` / `applyHeader()` and
-   `urlEncode()` / `urlDecode()`, with unit tests.
+2. ~~Add `detail::SessionUpdate` / `applyHeader()` and
+   `urlEncode()` / `urlDecode()`, with unit tests.~~ Done. Details beyond
+   §5.3/§5.4:
+   - `SessionUpdate::empty()` lets `runQuery()` skip work when nothing
+     changed.
+   - Within one statement, a later set or clear of the same property wins.
+   - Unsupported headers are recorded once each, by canonical name.
+   - `X-Trino-Set-Session` without `=` sets an empty value (same as the
+     JDBC driver). An empty property name throws `ProtocolException`.
+   - Only `X-Trino-*` headers are looked at. The `X-Presto-*` names sent
+     by servers configured with an alternate header name aren't
+     supported.
 3. In `runQuery()`: apply `USE` and session changes, send
    `X-Trino-Session`, throw on unsupported headers, and strip the
    trailing `;`. Add the session accessors and setters.

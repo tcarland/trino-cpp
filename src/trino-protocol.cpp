@@ -2,6 +2,7 @@
 
 #include <tcajson/JSON.h>
 
+#include <algorithm>
 #include <utility>
 
 namespace trino {
@@ -186,6 +187,68 @@ parseRows ( const JsonType * item, Page & page )
     }
 }
 
+
+/** State headers that items 3 and 5 will handle. Seeing one means the
+  * statement changed client state that this client can't carry yet.
+ **/
+const char * const kUnsupportedStateHeaders[] = {
+    "X-Trino-Added-Prepare",
+    "X-Trino-Deallocated-Prepare",
+    "X-Trino-Started-Transaction-Id",
+    "X-Trino-Clear-Transaction-Id",
+    "X-Trino-Set-Role",
+    "X-Trino-Set-Path",
+    "X-Trino-Set-Authorization-User",
+    "X-Trino-Reset-Authorization-User",
+};
+
+
+/** Strip leading and trailing spaces, tabs, CR and LF. **/
+std::string
+trim ( const std::string & s )
+{
+    const char * ws    = " \t\r\n";
+    const size_t first = s.find_first_not_of(ws);
+
+    if ( first == std::string::npos )
+        return {};
+
+    return s.substr(first, s.find_last_not_of(ws) - first + 1);
+}
+
+
+std::string
+toLower ( std::string s )
+{
+    for ( char & c : s )
+    {
+        if ( c >= 'A' && c <= 'Z' )
+            c = static_cast<char>(c - 'A' + 'a');
+    }
+    return s;
+}
+
+
+/** Value of one hex digit, or -1. **/
+int
+hexValue ( char c )
+{
+    if ( c >= '0' && c <= '9' )
+        return c - '0';
+    if ( c >= 'A' && c <= 'F' )
+        return c - 'A' + 10;
+    if ( c >= 'a' && c <= 'f' )
+        return c - 'a' + 10;
+    return -1;
+}
+
+
+void
+eraseValue ( std::vector<std::string> & v, const std::string & value )
+{
+    v.erase(std::remove(v.begin(), v.end(), value), v.end());
+}
+
 } // anonymous namespace
 
 
@@ -220,6 +283,132 @@ collectHeaderLine ( std::vector<std::string> & headers,
     }
 
     headers.push_back(std::move(s));
+}
+
+
+bool
+SessionUpdate::empty() const
+{
+    return ! setCatalog && ! setSchema && setSession.empty()
+        && clearSession.empty() && unsupported.empty();
+}
+
+
+void
+applyHeader ( SessionUpdate & update, const std::string & line )
+{
+    const size_t colon = line.find(':');
+    if ( colon == std::string::npos )
+        return;
+
+    const std::string name  = toLower(trim(line.substr(0, colon)));
+    const std::string value = trim(line.substr(colon + 1));
+
+    if ( name.compare(0, 8, "x-trino-") != 0 )
+        return;
+
+    if ( name == "x-trino-set-catalog" ) {
+        update.setCatalog = value;
+    }
+    else if ( name == "x-trino-set-schema" ) {
+        update.setSchema = value;
+    }
+    else if ( name == "x-trino-set-session" )
+    {
+        // "name=value": the value is URL-encoded and may itself contain '='.
+        const size_t      eq   = value.find('=');
+        const std::string prop = trim(value.substr(0, eq));
+        const std::string val  = ( eq == std::string::npos )
+                               ? std::string() : urlDecode(trim(value.substr(eq + 1)));
+
+        if ( prop.empty() )
+            throw ProtocolException("Trino response: X-Trino-Set-Session has no property name");
+
+        eraseValue(update.clearSession, prop);
+        update.setSession[prop] = val;
+    }
+    else if ( name == "x-trino-clear-session" )
+    {
+        if ( value.empty() )
+            throw ProtocolException("Trino response: X-Trino-Clear-Session has no property name");
+
+        update.setSession.erase(value);
+        eraseValue(update.clearSession, value);
+        update.clearSession.push_back(value);
+    }
+    else
+    {
+        for ( const char * hdr : kUnsupportedStateHeaders )
+        {
+            if ( name == toLower(hdr) )
+            {
+                eraseValue(update.unsupported, hdr);
+                update.unsupported.push_back(hdr);
+                break;
+            }
+        }
+    }
+}
+
+
+std::string
+urlEncode ( const std::string & s )
+{
+    static const char kHex[] = "0123456789ABCDEF";
+    std::string out;
+
+    out.reserve(s.size());
+
+    for ( const char ch : s )
+    {
+        const unsigned char c = static_cast<unsigned char>(ch);
+
+        if ( (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.' || c == '*' )
+        {
+            out += ch;
+        }
+        else
+        {
+            out += '%';
+            out += kHex[c >> 4];
+            out += kHex[c & 0x0F];
+        }
+    }
+
+    return out;
+}
+
+
+std::string
+urlDecode ( const std::string & s )
+{
+    std::string out;
+
+    out.reserve(s.size());
+
+    for ( size_t i = 0; i < s.size(); ++i )
+    {
+        if ( s[i] == '+' ) {
+            out += ' ';
+        }
+        else if ( s[i] == '%' )
+        {
+            const int hi = ( i + 2 < s.size() ) ? hexValue(s[i + 1]) : -1;
+            const int lo = ( i + 2 < s.size() ) ? hexValue(s[i + 2]) : -1;
+
+            if ( hi < 0 || lo < 0 )
+                throw ProtocolException("Trino response: malformed %-escape in '" + s + "'");
+
+            out += static_cast<char>((hi << 4) | lo);
+            i   += 2;
+        }
+        else {
+            out += s[i];
+        }
+    }
+
+    return out;
 }
 
 Page
