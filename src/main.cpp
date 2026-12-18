@@ -49,9 +49,11 @@ cellText ( const trino::Value & v )
 static void
 printTable ( const trino::QueryResult & res )
 {
-    if ( res.columns.empty() )
+    if ( res.updateType || res.columns.empty() )
     {
-        // Statements without a result set (e.g. CREATE TABLE, SET SESSION).
+        // Statements without a real result set (INSERT, CREATE TABLE, USE,
+        // SET SESSION, ...). Trino still sends a placeholder column for
+        // these ("rows" or "result"), so check updateType first.
         std::cout << res.updateType.value_or("OK");
         if ( res.updateCount )
             std::cout << ": " << *res.updateCount << " row(s)";

@@ -444,7 +444,11 @@ ASan/UBSan.
 
    Verified against a throwaway fake coordinator: every `nextUri` page
    was fetched, and `USE` through `execute()` was applied.
-5. Update the CLI's `printTable()` (§5.6).
+5. ~~Update the CLI's `printTable()` (§5.6).~~ Done. It checks
+   `updateType` first and keeps the `columns.empty()` check as a
+   fallback. Checked against a fake coordinator: `INSERT: 3 row(s)`,
+   `CREATE TABLE`, `DELETE` (no count), a normal `SELECT` table, and `-j`
+   unchanged.
 6. Run the integration checklist (§7) against a real Trino, which also
    covers item 1's outstanding integration run.
 7. Update the README (an `execute()` example, `USE` / `SET SESSION`
