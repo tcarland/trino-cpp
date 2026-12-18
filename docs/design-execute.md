@@ -1,0 +1,345 @@
+# Design: `execute()` for DML and DDL
+
+Roadmap item 2 ([`roadmap.md`](roadmap.md)). Builds on item 1
+([`design-structured-results.md`](design-structured-results.md)).
+
+| | |
+|---|---|
+| Status | Draft, for review |
+| Target version | 0.3.0 if it hasn't been tagged yet, otherwise 0.4.0 (see [Open Questions](#9-open-questions)) |
+| Requires | Item 1 (`runQuery()`, `detail::parsePage()`, `QueryResult::updateType` / `updateCount`) |
+
+---
+
+## 1. Problem
+
+`query()` runs any statement, but for statements that change data or
+schema it returns the wrong shape of result:
+
+1. **The outcome is hidden in a result set.** `INSERT`, `UPDATE`,
+   `DELETE`, `MERGE`, and CTAS return a one-row result with a single
+   `rows bigint` column. DDL (`CREATE`, `DROP`, `ALTER`, ...) returns a
+   placeholder result with a single `result boolean` column holding `true`
+   (see §3). Callers have to know this to find the affected-row count, and
+   our CLI prints these placeholders as tables.
+2. **No intent in the API.** There's no single call that means "run this
+   statement, wait until it finishes, and tell me what changed". Item 4
+   (bulk insert) needs exactly that call.
+3. **Session-changing statements silently do nothing.** `USE`,
+   `SET SESSION`, `PREPARE`, `START TRANSACTION` and similar statements
+   work by having the server send response headers (e.g.
+   `X-Trino-Set-Schema`). The client is expected to apply these and send
+   them back on later requests. The transport currently ignores all
+   response headers, so `query("USE hive.web")` succeeds but later queries
+   still run against the old schema. This already affects `query()`, and
+   `execute()` would make it more likely, because users will naturally
+   run `USE` through it.
+
+## 2. Goals and Non-Goals
+
+**Goals**
+- Add `Client::execute(sql)`, returning the update type and affected-row
+  count of a single statement.
+- Always run the statement to completion. Never stop polling early (see
+  §5.2).
+- Capture response headers in the transport. Apply `USE` (catalog and
+  schema) for every method, not just `execute()`.
+- Never silently ignore a session-changing statement we can't apply yet
+  (see §5.4).
+- Print update results properly in the CLI.
+
+**Non-goals** (other roadmap items)
+- Parameter binding and `PREPARE` / `EXECUTE ... USING` (item 3).
+- Batching and multi-row `INSERT` generation (item 4).
+- `SET SESSION`, transactions, roles, cancellation and timeouts (item 5).
+  This design only detects these statements.
+- Multi-statement scripts. Trino accepts one statement per request.
+
+## 3. Trino Behavior
+
+What the coordinator sends for non-query statements. These cases come from
+Trino's `Query.java` result handling. They are marked **verify** in §7 and
+must be confirmed against a real server before release.
+
+| Statement | `updateType` | `columns` / `data` | `updateCount` |
+|---|---|---|---|
+| `INSERT`, CTAS | `"INSERT"`, `"CREATE TABLE"` | `rows bigint` / `[[N]]` | `N` |
+| `UPDATE`, `DELETE`, `MERGE` | `"UPDATE"`, `"DELETE"`, `"MERGE"` | `rows bigint` / `[[N]]`, or `[[null]]` | `N`, or absent if the connector can't count |
+| `CREATE` / `DROP` / `ALTER` / `COMMENT` / `GRANT` ... | e.g. `"CREATE TABLE"`, `"DROP TABLE"` | placeholder `result boolean` / `[[true]]` | absent |
+| `USE`, `SET SESSION`, `PREPARE`, `START TRANSACTION` ... | e.g. `"USE"`, `"SET SESSION"` | placeholder, as above | absent, plus state headers (§5.3) |
+| `SELECT`, `SHOW`, `DESCRIBE`, `EXPLAIN` | absent | real result | absent |
+
+Notes:
+- The coordinator derives `updateCount` from the first row of the single
+  `rows bigint` column, on the page that carries that data. Our
+  `parsePage()` already reads it from any page, and `applyPage()` keeps
+  the last value it saw.
+- `updateCount` is optional. Some connectors report no count for row-level
+  `DELETE` / `UPDATE`, and DDL never has one.
+- Trino rejects a trailing `;` in the statement text.
+
+## 4. Public API
+
+### 4.1 ExecuteResult
+
+```cpp
+/** The outcome of a statement run with Client::execute(). **/
+struct ExecuteResult {
+    std::string                  queryId;
+    std::optional<std::string>   updateType;   // e.g. "INSERT", "CREATE TABLE"; nullopt for queries
+    std::optional<int64_t>       updateCount;  // rows affected, when the connector reports it
+};
+```
+
+- `updateType` is `std::optional` to match `QueryResult`.
+- `updateCount` stays optional and is never defaulted to 0. "Zero rows
+  affected" and "count unknown" are different answers.
+
+**Alternative considered:** returning `QueryResult` with `rows` left
+empty. That's less code, but the placeholder `columns` would leak into
+the result and callers couldn't tell from the type which fields matter. A
+three-field struct documents the intent. `QueryResult` keeps its own
+`updateType` / `updateCount` for callers that use `query()` for
+everything.
+
+### 4.2 Client::execute
+
+```cpp
+/**
+ * Execute a statement that doesn't return rows (INSERT, UPDATE, DELETE,
+ * MERGE, CREATE, DROP, ALTER, USE, ...) and wait for it to finish.
+ *
+ * Every response page is consumed so the statement runs to completion.
+ * Rows returned by the statement are discarded without being converted,
+ * so use query() for SELECT, SHOW, and similar statements.
+ *
+ * @param sql    One SQL statement, without a trailing ';'.
+ * @return       Query ID, update type, and affected-row count when reported.
+ * @throws QueryException    if Trino reports that the statement failed.
+ * @throws ProtocolException if a response can't be understood, or the
+ *                           statement changes session state that this
+ *                           client can't apply yet (see §5.4).
+ * @throws TrinoException    on transport or HTTP failure.
+ */
+ExecuteResult  execute ( const std::string & sql );
+```
+
+**`execute()` on a SELECT is allowed.** It drains the rows and returns a
+result with `updateType == nullopt`. We can't reject it up front without
+parsing SQL, and Trino only reports the statement kind after it has
+started. Callers who care can check `updateType`.
+
+### 4.3 Session accessors
+
+`USE` now changes the client's catalog and schema (§5.3), so add read
+access:
+
+```cpp
+const std::string &  catalog() const { return catalog_; }
+const std::string &  schema()  const { return schema_; }
+```
+
+## 5. Internal Design
+
+### 5.1 execute() on top of runQuery()
+
+No new paging code. `execute()` reuses the item 1 loop and skips row
+conversion:
+
+```cpp
+ExecuteResult
+Client::execute ( const std::string & sql )
+{
+    QueryResult meta;
+
+    runQuery(sql, false, [&meta] ( const std::string &, detail::Page & page ) {
+        return detail::applyPage(meta, page, nullptr);
+    });
+
+    return ExecuteResult{ meta.queryId, meta.updateType, meta.updateCount };
+}
+```
+
+With `withRows = false`, `parsePage()` still reads `id`, `error`,
+`nextUri`, `updateType` and `updateCount`, which is everything
+`execute()` needs.
+
+### 5.2 Always drain
+
+The `onPage` callback never returns `false`. If a client stops polling,
+Trino abandons the query after `query.client.timeout`. For a write, that
+can mean a failed or partially applied statement. Item 5 adds a real
+cancel. Until then, `execute()` only stops early when an exception is
+thrown, and the doc comment says so.
+
+### 5.3 Response header capture
+
+**Transport.** `submitQuery()` and `fetchNext()` install a
+`CURLOPT_HEADERFUNCTION` that collects header lines into a
+`std::vector<std::string>`:
+- The vector is cleared whenever a new status line (`HTTP/...`) arrives,
+  so only headers from the final response are kept (e.g. not those from a
+  `100 Continue`).
+- It is also cleared on each 503 retry.
+- Both functions return a small struct instead of a bare string:
+
+```cpp
+// src/trino-query.cpp (file-local)
+struct HttpResponse {
+    std::string               body;
+    std::vector<std::string>  headers;   // raw "Name: value" lines, CRLF stripped
+};
+```
+
+**Parsing (testable, in `src/trino-protocol.*`).**
+
+```cpp
+namespace detail {
+
+/** Client-state changes requested by the server via response headers. **/
+struct SessionUpdate {
+    std::optional<std::string>  setCatalog;      // X-Trino-Set-Catalog
+    std::optional<std::string>  setSchema;       // X-Trino-Set-Schema
+    std::vector<std::string>    unsupported;     // names of other state headers seen
+};
+
+/** Fold one raw header line into `update`. Header names are matched
+  * case-insensitively; values are trimmed. Unrelated headers are ignored.
+ **/
+void  applyHeader ( SessionUpdate & update, const std::string & line );
+
+}
+```
+
+The state headers Trino can send:
+
+| Header | Statement | Handled in |
+|---|---|---|
+| `X-Trino-Set-Catalog`, `X-Trino-Set-Schema` | `USE` | **item 2 (this design)** |
+| `X-Trino-Set-Session`, `X-Trino-Clear-Session` | `SET SESSION`, `RESET SESSION` | item 5 |
+| `X-Trino-Started-Transaction-Id`, `X-Trino-Clear-Transaction-Id` | `START TRANSACTION`, `COMMIT`, `ROLLBACK` | item 5 |
+| `X-Trino-Set-Role` | `SET ROLE` | item 5 |
+| `X-Trino-Set-Path` | `SET PATH` | item 5 |
+| `X-Trino-Set-Authorization-User`, `X-Trino-Reset-Authorization-User` | `SET` / `RESET SESSION AUTHORIZATION` | item 5 |
+| `X-Trino-Added-Prepare`, `X-Trino-Deallocated-Prepare` | `PREPARE`, `DEALLOCATE PREPARE` | item 3 |
+
+**Applying.**
+- `runQuery()` accumulates one `SessionUpdate` across all pages of a
+  statement.
+- When the statement finishes successfully, it applies `setCatalog` /
+  `setSchema` to `catalog_` / `schema_`.
+- Nothing is applied if the statement fails, or if a `RowHandler` stops it
+  early.
+- `runQuery()` becomes non-`const`.
+
+This lives in `runQuery()`, so `query()`, `select()` and `execute()` all
+handle `USE` the same way.
+
+### 5.4 Unsupported state changes
+
+If `SessionUpdate::unsupported` isn't empty when the statement finishes,
+`runQuery()` throws `ProtocolException`, e.g.:
+
+> `SET SESSION` succeeded on the server, but this client can't apply
+> `X-Trino-Set-Session` yet (roadmap item 5); the change has no effect.
+
+Reasoning:
+- Today these statements report success while having no effect.
+- Failing loudly matches item 1's "failed queries must not look
+  successful" principle.
+- For most of these statements, the server keeps no state of its own. The
+  client was supposed to carry it, so nothing is left behind.
+- The exception is `START TRANSACTION`. Trino has already opened a
+  transaction, which is left to time out on the server. This is
+  acceptable until item 5, and it's documented.
+
+Items 3 and 5 move each header from `unsupported` into handled state.
+See [Open Questions](#9-open-questions) for the alternatives.
+
+### 5.5 CLI (`src/main.cpp`)
+
+- `printTable()` checks `res.updateType` first. If it's set, it prints
+  `INSERT: 3 row(s)` or `CREATE TABLE` instead of the placeholder table.
+  This replaces the current `columns.empty()` check, which never matches
+  against a real server because of the `result` placeholder column.
+- No new flag. `-q` already accepts any statement, and the CLI keeps
+  calling `query()`, so `SELECT` output doesn't change.
+
+## 6. Compatibility
+
+- **Additive API:** `ExecuteResult`, `execute()`, `catalog()`, and
+  `schema()`.
+- **Behavior change 1:** `USE` through any method now changes the
+  client's catalog and schema for later statements. This is a fix, but a
+  program that ran `USE` and relied on it having no effect will behave
+  differently.
+- **Behavior change 2:** statements in the "item 3" and "item 5" rows of
+  §5.3 now throw instead of silently succeeding.
+- **No ABI promise:** `Client` gains no data members (the session fields
+  already exist). The library is static, so this isn't a concern anyway.
+
+## 7. Testing
+
+**Unit tests** (`test/trino-protocol-test.cpp`, no server):
+- `execute()`-style processing (`parsePage(withRows=false)` +
+  `applyPage`) on recorded pages:
+  - `INSERT` with `updateCount` on a later page than the first;
+  - `DELETE` with no `updateCount`;
+  - `CREATE TABLE` with the `result` placeholder;
+  - a `SELECT` (`updateType` stays empty);
+  - `BIGINT`-max `updateCount`.
+- `applyHeader()`:
+  - `USE catalog.schema` and `USE schema`;
+  - header names in mixed case;
+  - surrounding whitespace and a stray `\r`;
+  - unrelated headers are ignored;
+  - each unsupported header is recorded by name;
+  - a header line without a colon.
+
+**Integration** (manual, local Trino with `memory` and `tpch` catalogs). Every
+case marked **verify** in §3:
+- `CREATE TABLE memory.default.t (id bigint, name varchar)`
+- `INSERT INTO ... VALUES (1,'a'),(2,'b')` returns `updateCount = 2`
+- CTAS from `tpch.tiny.nation`
+- `DELETE` on the memory connector (whether a count is reported)
+- `DROP TABLE`
+- `USE tpch.tiny`, then an unqualified `SELECT * FROM nation`
+- `SET SESSION query_max_run_time = '1m'` throws (§5.4)
+- a failing `INSERT` (type mismatch) throws `QueryException`
+
+**Hygiene:** warning-free with `-Wall -Wextra`; unit tests under
+ASan/UBSan.
+
+## 8. Rollout
+
+1. Add `HttpResponse` and header capture to `submitQuery()` /
+   `fetchNext()`.
+2. Add `detail::SessionUpdate` / `applyHeader()` and their unit tests.
+3. Apply `USE` and throw on unsupported headers in `runQuery()`. Add
+   `catalog()` / `schema()`.
+4. Add `ExecuteResult` and `execute()`, plus the unit tests on recorded
+   pages.
+5. Update the CLI's `printTable()` (§5.5).
+6. Run the integration checklist (§7) against a real Trino, which also
+   covers item 1's outstanding integration run.
+7. Update the README (an `execute()` example, `USE` behavior, and the
+   unsupported-statement note) and the roadmap.
+
+## 9. Open Questions
+
+1. **Unsupported session statements (§5.4).** Options:
+   - (a) throw after the statement completes **(recommended)**;
+   - (b) keep ignoring them silently (today's behavior);
+   - (c) implement `SET SESSION` / `RESET SESSION` now as well. That's a
+     small map sent as `X-Trino-Session`, pulled forward from item 5.
+2. **Release.** `Client::Version` and `CMakeLists.txt` already say 0.3.0,
+   but only `v0.2.0` is tagged. Ship item 2 in 0.3.0 alongside item 1, or
+   tag 0.3.0 first and target 0.4.0?
+3. **Trailing semicolon.** Should `execute()` / `query()` strip one
+   trailing `;` (and whitespace) for convenience, or pass SQL through
+   unchanged? Recommendation: strip it. Users paste SQL from other tools,
+   and Trino's error for it is unclear.
+4. **`execute()` returning a count only.** Is a convenience
+   `int64_t executeUpdate(sql)` (throwing if there's no count) worth
+   adding, or is `execute(sql).updateCount` enough? Recommendation: skip
+   it for now.

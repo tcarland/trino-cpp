@@ -381,16 +381,16 @@ was added with this work and runs via `make test`. Coverage:
 5. ~~Add `Value`, `QueryResult`, and both `query()` overloads.~~ Done.
 6. ~~Update `src/main.cpp` to use `query()`, print a table, and report
    `QueryException` details.~~ Done.
-7. ~~Update the README.~~ Done. **Remaining:** bump the version to 0.3.0
-   in `CMakeLists.txt` and `Client::Version` at release time.
+7. ~~Update the README.~~ Done. ~~Bump the version to 0.3.0.~~ Done
+   (`CMakeLists.txt` and `Client::Version`; not yet tagged).
 8. ~~Move the `Containerfile` to a `tcalibcore` tag with the new
    `tcajson`.~~ Done (`v26.12.18`). **Remaining:** update tcmake's
    `trinocpp` registration (§6.3).
 
 ## 9. Open Questions
 
-1. **`Select()` naming:** keep it, rename to `select()`, or deprecate it in
-   favor of `query()`? It's unchanged for now.
+1. ~~**`Select()` naming.**~~ Resolved: renamed to `select()` (commit
+   `80250c1`). Older sections of this doc still say `Select()`.
 2. ~~**Prefix variable.**~~ Resolved: `TCMAKE_PREFIX` everywhere.
 3. **Typed accessor failures:** `asInt64()` etc. throw `ValueError`
    (implemented). An `std::optional` variant could be added later if

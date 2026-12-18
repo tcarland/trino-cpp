@@ -273,6 +273,6 @@ once the client stops polling.
 
 #### Raw JSON
 
-`selectAll(table, limit)` and `Select(sql)` are still available. They
+`selectAll(table, limit)` and `select(sql)` are still available. They
 return every response page joined into one JSON array string, and now
 throw `QueryException` when the query fails.

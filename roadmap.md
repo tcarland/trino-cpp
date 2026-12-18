@@ -12,11 +12,11 @@ implementation.
 
 | API | Behavior |
 |---|---|
-| `Client::Version` | Static library version string (`"0.2.0"`, hand-synced with `CMakeLists.txt`). |
+| `Client::Version` | Static library version string (`"0.3.0"`, hand-synced with `CMakeLists.txt`). |
 | `query(sql)` | Runs a statement and returns a parsed `QueryResult` (columns, rows of `Value`, update type/count). |
 | `query(sql, handler)` | Same, but streams rows to a `RowHandler` instead of holding them in memory. |
-| `selectAll(table, limit)` | Builds `SELECT * FROM <table> [LIMIT n]` and calls `Select()`. |
-| `Select(sql)` | Returns all raw response pages joined into one JSON array string. |
+| `selectAll(table, limit)` | Builds `SELECT * FROM <table> [LIMIT n]` and calls `select()`. |
+| `select(sql)` | Returns all raw response pages joined into one JSON array string (renamed from `Select()`). |
 
 All methods throw `QueryException` when Trino reports a query error.
 
@@ -48,7 +48,7 @@ Item 5 doesn't depend on the others and can be scheduled at any point.
 
 ### 1. Structured results and query error detection
 
-**Status: implemented** (targets 0.3.0; version bump pending). See
+**Status: implemented** in 0.3.0 (not yet tagged). See
 [design §10 "As Built"](design-structured-results.md#10-as-built).
 Remaining: an integration run against a real Trino server, and updating
 tcmake's `trinocpp` registration so downstream projects also link
@@ -64,6 +64,7 @@ when a query fails.
 - Detect the `error` object in responses and throw a richer exception that
   includes `errorName`, `errorCode`, `message`, and `queryId`.
 - Keep the raw-JSON `Select()` for callers that want it, or deprecate it.
+  (Kept, renamed to `select()`.)
 
 **Why first:** Trino reports query failures (syntax errors, missing tables,
 permission errors) with HTTP 200 and an `error` object in the body. Today
@@ -98,6 +99,13 @@ item also depends on parsing responses.
 `DROP` that returns `updateType` and `updateCount` from the final response
 instead of a result set. Bulk insert (item 4) builds on this. `QueryResult`
 already captures `updateType` and `updateCount` (item 1).
+
+**Status: design in review.**
+
+**Design doc:** [`design-execute.md`](design-execute.md). It also covers
+capturing response headers so that `USE` takes effect, and failing loudly
+on session statements (`SET SESSION`, `PREPARE`, ...) that items 3 and 5
+will implement.
 
 ### 3. Prepared statements and parameter binding
 
