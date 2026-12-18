@@ -104,7 +104,7 @@ printTable ( const trino::QueryResult & res )
 int 
 main ( int argc, char * argv[] ) 
 {
-    char   optChar;
+    int    optChar;
     char  *uristr   = nullptr;
     char  *userstr  = nullptr;
     char  *pwfile   = nullptr;
@@ -126,7 +126,7 @@ main ( int argc, char * argv[] )
                                       {0,0,0,0}
                                     };
 
-    while ( (optChar = ::getopt_long(argc, argv, "hu:U:P:q:j", l_opts, &optindx)) != EOF ) {
+    while ( (optChar = ::getopt_long(argc, argv, "hu:U:P:q:j", l_opts, &optindx)) != -1 ) {
         switch ( optChar ) {
             case 'u':
                 uristr  = ::strdup(optarg);
