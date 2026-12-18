@@ -48,8 +48,8 @@ Item 5 doesn't depend on the others and can be scheduled at any point.
 
 ### 1. Structured results and query error detection
 
-**Status: implemented** in 0.3.0 (not yet tagged). See
-[design §10 "As Built"](design-structured-results.md#10-as-built).
+**Status: implemented** in 0.3.0 (tagged `v0.3.0`). See
+[design §10 "As Built"](docs/design-structured-results.md#10-as-built).
 Remaining: an integration run against a real Trino server, and updating
 tcmake's `trinocpp` registration so downstream projects also link
 `tcajson`.
@@ -71,7 +71,7 @@ permission errors) with HTTP 200 and an `error` object in the body. Today
 `Select()` returns those responses as if the query succeeded. Every later
 item also depends on parsing responses.
 
-**Design doc:** [`design-structured-results.md`](design-structured-results.md)
+**Design doc:** [`design-structured-results.md`](docs/design-structured-results.md)
 
 **JSON library:** use our own `tcajson` (`../tcajson`; memory file
 `~/.agents/memory/tcajson.md`). It replaced the hand-rolled
@@ -100,12 +100,13 @@ item also depends on parsing responses.
 instead of a result set. Bulk insert (item 4) builds on this. `QueryResult`
 already captures `updateType` and `updateCount` (item 1).
 
-**Status: design in review.**
+**Status: in progress for 0.4.0.**
 
-**Design doc:** [`design-execute.md`](design-execute.md). It also covers
-capturing response headers so that `USE` takes effect, and failing loudly
-on session statements (`SET SESSION`, `PREPARE`, ...) that items 3 and 5
-will implement.
+**Design doc:** [`design-execute.md`](docs/design-execute.md). It also covers
+capturing response headers so that `USE` and `SET SESSION` / `RESET
+SESSION` take effect, stripping a trailing `;`, and failing loudly on the
+session statements (`PREPARE`, `START TRANSACTION`, ...) that items 3
+and 5 will implement.
 
 ### 3. Prepared statements and parameter binding
 
@@ -148,9 +149,9 @@ approach for millions of rows: write files to object storage, then run
   running on the cluster.
 - **Timeouts and retry policy:** configurable connect/request timeouts and
   503 retry settings, replacing the hard-coded 60 × 100 ms.
-- **Session settings:** session properties (`X-Trino-Session`), client tags
-  and source (`X-Trino-Client-Tags`, `X-Trino-Source`), and switching
-  catalog/schema at runtime.
+- **Session settings:** client tags and source (`X-Trino-Client-Tags`,
+  `X-Trino-Source`). Session properties (`SET SESSION`,
+  `X-Trino-Session`) and `USE` catalog/schema switching moved to item 2.
 - **Connection reuse:** keep one CURL handle per `Client` instead of
   creating one per request.
 - **Transactions (optional, lower priority):** via

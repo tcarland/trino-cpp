@@ -3,9 +3,9 @@
 /*  Internal: Trino client-protocol response parsing.
  *
  *  Not installed and not part of the public API. Kept separate from the
- *  HTTP transport so recorded response bodies can be unit-tested without a
- *  server. This is the only part of the library that uses tcajson, and its
- *  interface exposes no tcajson types.
+ *  HTTP transport so recorded response bodies and headers can be
+ *  unit-tested without a server. This is the only part of the library that
+ *  uses tcajson, and its interface exposes no tcajson types.
  */
 
 #include "trino-query.h"
@@ -17,6 +17,27 @@
 
 namespace trino {
 namespace detail {
+
+/** One HTTP response from the coordinator. **/
+struct HttpResponse {
+    std::string               body;
+    std::vector<std::string>  headers;   // "Name: value" lines of the final response, CRLF stripped
+};
+
+
+/** Fold one raw header line, as delivered by libcurl's header callback,
+  * into `headers`.
+  *
+  *  - A status line ("HTTP/...") starts a new response, so `headers` is
+  *    cleared. Only the final response's headers are kept, e.g. not those
+  *    of a "100 Continue" or a proxy CONNECT.
+  *  - The trailing CR/LF is removed, and the blank line that ends the
+  *    header block is skipped.
+  *  - A line starting with a space or tab continues the previous header
+  *    (obsolete line folding) and is joined to it with a single space.
+ **/
+void  collectHeaderLine ( std::vector<std::string> & headers,
+                          const std::string        & line );
 
 /** One parsed response page from /v1/statement or a nextUri. **/
 struct Page {

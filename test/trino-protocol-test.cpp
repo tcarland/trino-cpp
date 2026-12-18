@@ -22,6 +22,7 @@ using trino::Value;
 using trino::ValueError;
 using trino::detail::Page;
 using trino::detail::applyPage;
+using trino::detail::collectHeaderLine;
 using trino::detail::parsePage;
 
 static int  g_checks   = 0;
@@ -417,6 +418,74 @@ testValueConversions()
 }
 
 
+/** Feed raw lines through collectHeaderLine(), as libcurl would. **/
+static std::vector<std::string>
+collectHeaders ( const std::vector<std::string> & lines )
+{
+    std::vector<std::string> headers;
+    for ( const auto & line : lines )
+        collectHeaderLine(headers, line);
+    return headers;
+}
+
+
+static void
+testHeaderLines()
+{
+    // Typical response: status line, headers, blank terminator.
+    auto h = collectHeaders({
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: application/json\r\n",
+        "X-Trino-Set-Schema: tiny\r\n",
+        "\r\n" });
+    CHECK(h.size() == 2);
+    CHECK(h[0] == "Content-Type: application/json");
+    CHECK(h[1] == "X-Trino-Set-Schema: tiny");
+
+    // Interim responses are discarded; only the final block is kept.
+    h = collectHeaders({
+        "HTTP/1.1 100 Continue\r\n",
+        "X-Interim: yes\r\n",
+        "\r\n",
+        "HTTP/2 200\r\n",
+        "x-trino-set-catalog: tpch\r\n",
+        "\r\n" });
+    CHECK(h.size() == 1);
+    CHECK(h[0] == "x-trino-set-catalog: tpch");
+
+    // Bare LF line endings and a line without any terminator.
+    h = collectHeaders({ "HTTP/1.1 200 OK\n", "A: 1\n", "B: 2" });
+    CHECK(h.size() == 2);
+    CHECK(h[0] == "A: 1");
+    CHECK(h[1] == "B: 2");
+
+    // Obsolete folding joins continuation lines with one space.
+    h = collectHeaders({
+        "HTTP/1.1 200 OK\r\n",
+        "X-Long: part one\r\n",
+        " \t part two\r\n",
+        "\tpart three\r\n",
+        "   \r\n",                      // whitespace-only continuation: ignored
+        "\r\n" });
+    CHECK(h.size() == 1);
+    CHECK(h[0] == "X-Long: part one part two part three");
+
+    // A continuation with nothing before it is dropped.
+    h = collectHeaders({ "HTTP/1.1 200 OK\r\n", " orphan\r\n", "C: 3\r\n" });
+    CHECK(h.size() == 1);
+    CHECK(h[0] == "C: 3");
+
+    // Each new status line resets (e.g. a 503 seen on the same handle).
+    h = collectHeaders({
+        "HTTP/1.1 503 Service Unavailable\r\n",
+        "Retry-After: 1\r\n",
+        "\r\n",
+        "HTTP/1.1 200 OK\r\n",
+        "\r\n" });
+    CHECK(h.empty());
+}
+
+
 // ----------------------------------------------------------------------
 
 int
@@ -433,6 +502,7 @@ main()
     testWithoutRows();
     testRowHandler();
     testValueConversions();
+    testHeaderLines();
 
     std::cout << (g_checks - g_failures) << "/" << g_checks << " checks passed\n";
     return g_failures == 0 ? 0 : 1;

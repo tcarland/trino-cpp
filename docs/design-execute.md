@@ -1,12 +1,12 @@
 # Design: `execute()` for DML and DDL
 
-Roadmap item 2 ([`roadmap.md`](roadmap.md)). Builds on item 1
+Roadmap item 2 ([`roadmap.md`](../roadmap.md)). Builds on item 1
 ([`design-structured-results.md`](design-structured-results.md)).
 
 | | |
 |---|---|
-| Status | Draft, for review |
-| Target version | 0.3.0 if it hasn't been tagged yet, otherwise 0.4.0 (see [Open Questions](#9-open-questions)) |
+| Status | Approved; implementation in progress (see [§8 Rollout](#8-rollout)) |
+| Target version | 0.4.0 (branch `tca040`; 0.3.0 is tagged) |
 | Requires | Item 1 (`runQuery()`, `detail::parsePage()`, `QueryResult::updateType` / `updateCount`) |
 
 ---
@@ -43,16 +43,18 @@ schema it returns the wrong shape of result:
 - Always run the statement to completion. Never stop polling early (see
   §5.2).
 - Capture response headers in the transport. Apply `USE` (catalog and
-  schema) for every method, not just `execute()`.
+  schema) and `SET SESSION` / `RESET SESSION` for every method, not just
+  `execute()`.
 - Never silently ignore a session-changing statement we can't apply yet
-  (see §5.4).
+  (see §5.5).
+- Strip a trailing `;` from statement text (§5.7).
 - Print update results properly in the CLI.
 
 **Non-goals** (other roadmap items)
 - Parameter binding and `PREPARE` / `EXECUTE ... USING` (item 3).
 - Batching and multi-row `INSERT` generation (item 4).
-- `SET SESSION`, transactions, roles, cancellation and timeouts (item 5).
-  This design only detects these statements.
+- Transactions, roles, `SET PATH`, session authorization, cancellation
+  and timeouts (item 5). This design only detects these statements.
 - Multi-statement scripts. Trino accepts one statement per request.
 
 ## 3. Trino Behavior
@@ -76,7 +78,7 @@ Notes:
   the last value it saw.
 - `updateCount` is optional. Some connectors report no count for row-level
   `DELETE` / `UPDATE`, and DDL never has one.
-- Trino rejects a trailing `;` in the statement text.
+- Trino rejects a trailing `;` in the statement text. We strip it (§5.7).
 
 ## 4. Public API
 
@@ -113,12 +115,12 @@ everything.
  * Rows returned by the statement are discarded without being converted,
  * so use query() for SELECT, SHOW, and similar statements.
  *
- * @param sql    One SQL statement, without a trailing ';'.
+ * @param sql    One SQL statement. A trailing ';' is stripped.
  * @return       Query ID, update type, and affected-row count when reported.
  * @throws QueryException    if Trino reports that the statement failed.
  * @throws ProtocolException if a response can't be understood, or the
  *                           statement changes session state that this
- *                           client can't apply yet (see §5.4).
+ *                           client can't apply yet (see §5.5).
  * @throws TrinoException    on transport or HTTP failure.
  */
 ExecuteResult  execute ( const std::string & sql );
@@ -131,13 +133,29 @@ started. Callers who care can check `updateType`.
 
 ### 4.3 Session accessors
 
-`USE` now changes the client's catalog and schema (§5.3), so add read
-access:
+`USE`, `SET SESSION` and `RESET SESSION` now change client state (§5.3,
+§5.4), so add access to it:
 
 ```cpp
 const std::string &  catalog() const { return catalog_; }
 const std::string &  schema()  const { return schema_; }
+
+/** Session properties sent with every statement (X-Trino-Session). **/
+const std::map<std::string, std::string> &  sessionProperties() const;
+
+/** Same effect as SET SESSION name = 'value', without a round trip. The
+  * property isn't validated until the next statement is submitted; Trino
+  * then fails that statement if the name or value is invalid.
+  * @throws std::invalid_argument if `name` isn't [A-Za-z0-9_.]+
+ **/
+void  setSessionProperty   ( const std::string & name, const std::string & value );
+
+/** Same effect as RESET SESSION name. No-op if the property isn't set. **/
+void  resetSessionProperty ( const std::string & name );
 ```
+
+The setters are pulled forward from item 5. They cost almost nothing once
+the map exists, and let callers configure a client without running SQL.
 
 ## 5. Internal Design
 
@@ -181,13 +199,20 @@ thrown, and the doc comment says so.
   so only headers from the final response are kept (e.g. not those from a
   `100 Continue`).
 - It is also cleared on each 503 retry.
-- Both functions return a small struct instead of a bare string:
+- The line handling (strip CRLF, reset on a status line, skip the blank
+  terminator, join obsolete folded lines) is a pure function,
+  `detail::collectHeaderLine()`, so it can be unit-tested without a
+  server.
+- Both functions return `detail::HttpResponse` instead of a bare string.
+  It's defined in `src/trino-protocol.h` and forward-declared in the
+  public header, like `detail::Page`, because the private method
+  declarations name it:
 
 ```cpp
-// src/trino-query.cpp (file-local)
+// src/trino-protocol.h
 struct HttpResponse {
     std::string               body;
-    std::vector<std::string>  headers;   // raw "Name: value" lines, CRLF stripped
+    std::vector<std::string>  headers;   // "Name: value" lines of the final response, CRLF stripped
 };
 ```
 
@@ -198,9 +223,11 @@ namespace detail {
 
 /** Client-state changes requested by the server via response headers. **/
 struct SessionUpdate {
-    std::optional<std::string>  setCatalog;      // X-Trino-Set-Catalog
-    std::optional<std::string>  setSchema;       // X-Trino-Set-Schema
-    std::vector<std::string>    unsupported;     // names of other state headers seen
+    std::optional<std::string>          setCatalog;      // X-Trino-Set-Catalog
+    std::optional<std::string>          setSchema;       // X-Trino-Set-Schema
+    std::map<std::string, std::string>  setSession;      // X-Trino-Set-Session (values decoded)
+    std::vector<std::string>            clearSession;    // X-Trino-Clear-Session
+    std::vector<std::string>            unsupported;     // names of other state headers seen
 };
 
 /** Fold one raw header line into `update`. Header names are matched
@@ -216,7 +243,7 @@ The state headers Trino can send:
 | Header | Statement | Handled in |
 |---|---|---|
 | `X-Trino-Set-Catalog`, `X-Trino-Set-Schema` | `USE` | **item 2 (this design)** |
-| `X-Trino-Set-Session`, `X-Trino-Clear-Session` | `SET SESSION`, `RESET SESSION` | item 5 |
+| `X-Trino-Set-Session`, `X-Trino-Clear-Session` | `SET SESSION`, `RESET SESSION` | **item 2 (this design, §5.4)** |
 | `X-Trino-Started-Transaction-Id`, `X-Trino-Clear-Transaction-Id` | `START TRANSACTION`, `COMMIT`, `ROLLBACK` | item 5 |
 | `X-Trino-Set-Role` | `SET ROLE` | item 5 |
 | `X-Trino-Set-Path` | `SET PATH` | item 5 |
@@ -227,21 +254,60 @@ The state headers Trino can send:
 - `runQuery()` accumulates one `SessionUpdate` across all pages of a
   statement.
 - When the statement finishes successfully, it applies `setCatalog` /
-  `setSchema` to `catalog_` / `schema_`.
+  `setSchema` to `catalog_` / `schema_`, and `setSession` /
+  `clearSession` to `session_`.
 - Nothing is applied if the statement fails, or if a `RowHandler` stops it
   early.
 - `runQuery()` becomes non-`const`.
 
 This lives in `runQuery()`, so `query()`, `select()` and `execute()` all
-handle `USE` the same way.
+handle `USE` and `SET SESSION` the same way.
 
-### 5.4 Unsupported state changes
+### 5.4 Session properties
+
+The client keeps `std::map<std::string, std::string> session_` (name to
+raw value).
+
+**Request.** `submitQuery()` sends one header per property:
+
+```
+X-Trino-Session: query_max_run_time=1m
+X-Trino-Session: hive.compression_codec=ZSTD
+```
+
+- Values are URL-encoded. The server URL-decodes them, so a `,`, `=`,
+  `+`, `%` or space in a value must be escaped.
+- Names are restricted to `[A-Za-z0-9_.]` (catalog properties are
+  `catalog.name`), so they need no encoding and can't inject headers.
+- Only the POST carries session headers. Trino binds the session when the
+  query is created, so `nextUri` GETs don't need them.
+
+**Response.**
+- `X-Trino-Set-Session: name=value`: split on the first `=`, then
+  URL-decode the value (`+` means space).
+- `X-Trino-Clear-Session: name`: remove the property.
+- A malformed `%` escape in a server value throws `ProtocolException`.
+
+The encoding helpers are internal and unit-tested:
+
+```cpp
+namespace detail {
+std::string  urlEncode ( const std::string & s );   // keeps A-Z a-z 0-9 - _ . * ; everything else %XX
+std::string  urlDecode ( const std::string & s );   // %XX and '+'; throws ProtocolException on bad escapes
+}
+```
+
+The kept set matches Java's `URLEncoder`, which is what the Trino server
+and JDBC driver use.
+
+### 5.5 Unsupported state changes
 
 If `SessionUpdate::unsupported` isn't empty when the statement finishes,
 `runQuery()` throws `ProtocolException`, e.g.:
 
-> `SET SESSION` succeeded on the server, but this client can't apply
-> `X-Trino-Set-Session` yet (roadmap item 5); the change has no effect.
+> `START TRANSACTION` succeeded on the server, but this client can't apply
+> `X-Trino-Started-Transaction-Id` yet (roadmap item 5); the change has no
+> effect.
 
 Reasoning:
 - Today these statements report success while having no effect.
@@ -254,9 +320,8 @@ Reasoning:
   acceptable until item 5, and it's documented.
 
 Items 3 and 5 move each header from `unsupported` into handled state.
-See [Open Questions](#9-open-questions) for the alternatives.
 
-### 5.5 CLI (`src/main.cpp`)
+### 5.6 CLI (`src/main.cpp`)
 
 - `printTable()` checks `res.updateType` first. If it's set, it prints
   `INSERT: 3 row(s)` or `CREATE TABLE` instead of the placeholder table.
@@ -265,18 +330,29 @@ See [Open Questions](#9-open-questions) for the alternatives.
 - No new flag. `-q` already accepts any statement, and the CLI keeps
   calling `query()`, so `SELECT` output doesn't change.
 
+### 5.7 Trailing semicolon
+
+`runQuery()` strips trailing whitespace, then at most one trailing `;`,
+then trailing whitespace again, before submitting. This applies to every
+method. Only one `;` is removed, so `SELECT 1;;` still reaches Trino and
+fails there. We don't try to detect `;` inside a trailing comment or
+string literal; that would need a SQL lexer.
+
 ## 6. Compatibility
 
-- **Additive API:** `ExecuteResult`, `execute()`, `catalog()`, and
-  `schema()`.
-- **Behavior change 1:** `USE` through any method now changes the
-  client's catalog and schema for later statements. This is a fix, but a
-  program that ran `USE` and relied on it having no effect will behave
-  differently.
+- **Additive API:** `ExecuteResult`, `execute()`, `catalog()`, `schema()`,
+  `sessionProperties()`, `setSessionProperty()`, and
+  `resetSessionProperty()`.
+- **Behavior change 1:** `USE` and `SET SESSION` / `RESET SESSION`
+  through any method now change the client's state for later statements.
+  This is a fix, but a program that relied on them having no effect will
+  behave differently.
 - **Behavior change 2:** statements in the "item 3" and "item 5" rows of
   §5.3 now throw instead of silently succeeding.
-- **No ABI promise:** `Client` gains no data members (the session fields
-  already exist). The library is static, so this isn't a concern anyway.
+- **Behavior change 3:** a trailing `;` no longer causes a Trino syntax
+  error.
+- **No ABI promise:** `Client` gains a `session_` member. The library is
+  static, so this isn't a concern.
 
 ## 7. Testing
 
@@ -288,13 +364,21 @@ See [Open Questions](#9-open-questions) for the alternatives.
   - `CREATE TABLE` with the `result` placeholder;
   - a `SELECT` (`updateType` stays empty);
   - `BIGINT`-max `updateCount`.
+- `collectHeaderLine()`: CRLF stripping, reset on `HTTP/1.1 100` then
+  `HTTP/1.1 200`, the blank terminator, and folded continuation lines.
 - `applyHeader()`:
   - `USE catalog.schema` and `USE schema`;
+  - `X-Trino-Set-Session` with an encoded value (`a%2Cb+c` -> `a,b c`),
+    a value containing `=`, and an empty value;
+  - `X-Trino-Clear-Session`;
   - header names in mixed case;
   - surrounding whitespace and a stray `\r`;
   - unrelated headers are ignored;
   - each unsupported header is recorded by name;
   - a header line without a colon.
+- `urlEncode()` / `urlDecode()`: round trips, reserved characters, UTF-8
+  bytes, and bad escapes (`%`, `%G1`).
+- Trailing `;` stripping.
 
 **Integration** (manual, local Trino with `memory` and `tpch` catalogs). Every
 case marked **verify** in §3:
@@ -304,7 +388,11 @@ case marked **verify** in §3:
 - `DELETE` on the memory connector (whether a count is reported)
 - `DROP TABLE`
 - `USE tpch.tiny`, then an unqualified `SELECT * FROM nation`
-- `SET SESSION query_max_run_time = '1m'` throws (§5.4)
+- `SET SESSION query_max_run_time = '1m'`, then `SHOW SESSION` shows it;
+  `RESET SESSION query_max_run_time` clears it
+- `setSessionProperty()` with a value containing `,` and a space
+- `START TRANSACTION` throws (§5.5)
+- `SELECT 1;` succeeds
 - a failing `INSERT` (type mismatch) throws `QueryException`
 
 **Hygiene:** warning-free with `-Wall -Wextra`; unit tests under
@@ -312,34 +400,31 @@ ASan/UBSan.
 
 ## 8. Rollout
 
-1. Add `HttpResponse` and header capture to `submitQuery()` /
-   `fetchNext()`.
-2. Add `detail::SessionUpdate` / `applyHeader()` and their unit tests.
-3. Apply `USE` and throw on unsupported headers in `runQuery()`. Add
-   `catalog()` / `schema()`.
+1. ~~Add `HttpResponse`, `detail::collectHeaderLine()` and header capture
+   to `submitQuery()` / `fetchNext()`.~~ Done. The header callback
+   returns 0 (aborting the transfer) instead of letting an exception
+   cross libcurl's C frames.
+2. Add `detail::SessionUpdate` / `applyHeader()` and
+   `urlEncode()` / `urlDecode()`, with unit tests.
+3. In `runQuery()`: apply `USE` and session changes, send
+   `X-Trino-Session`, throw on unsupported headers, and strip the
+   trailing `;`. Add the session accessors and setters.
 4. Add `ExecuteResult` and `execute()`, plus the unit tests on recorded
    pages.
-5. Update the CLI's `printTable()` (§5.5).
+5. Update the CLI's `printTable()` (§5.6).
 6. Run the integration checklist (§7) against a real Trino, which also
    covers item 1's outstanding integration run.
-7. Update the README (an `execute()` example, `USE` behavior, and the
-   unsupported-statement note) and the roadmap.
+7. Update the README (an `execute()` example, `USE` / `SET SESSION`
+   behavior, and the unsupported-statement note), the roadmap, and bump
+   the version to 0.4.0.
 
-## 9. Open Questions
+## 9. Decisions
 
-1. **Unsupported session statements (§5.4).** Options:
-   - (a) throw after the statement completes **(recommended)**;
-   - (b) keep ignoring them silently (today's behavior);
-   - (c) implement `SET SESSION` / `RESET SESSION` now as well. That's a
-     small map sent as `X-Trino-Session`, pulled forward from item 5.
-2. **Release.** `Client::Version` and `CMakeLists.txt` already say 0.3.0,
-   but only `v0.2.0` is tagged. Ship item 2 in 0.3.0 alongside item 1, or
-   tag 0.3.0 first and target 0.4.0?
-3. **Trailing semicolon.** Should `execute()` / `query()` strip one
-   trailing `;` (and whitespace) for convenience, or pass SQL through
-   unchanged? Recommendation: strip it. Users paste SQL from other tools,
-   and Trino's error for it is unclear.
-4. **`execute()` returning a count only.** Is a convenience
-   `int64_t executeUpdate(sql)` (throwing if there's no count) worth
-   adding, or is `execute(sql).updateCount` enough? Recommendation: skip
-   it for now.
+The open questions from the draft, as resolved:
+
+1. **Session statements:** implement `SET SESSION` / `RESET SESSION` now
+   (§5.4). The remaining state statements throw (§5.5).
+2. **Release:** 0.3.0 is tagged. Item 2 targets 0.4.0.
+3. **Trailing semicolon:** strip it (§5.7).
+4. **`executeUpdate()`:** skipped for now. Use
+   `execute(sql).updateCount`.

@@ -135,6 +135,7 @@ using RowHandler = std::function<bool ( const std::vector<Column> & columns,
 
 namespace detail {
 struct Page;
+struct HttpResponse;
 }
 
 
@@ -192,8 +193,8 @@ private:
     void runQuery ( const std::string & sql, bool withRows,
                     const PageHandler & onPage ) const;
 
-    std::string submitQuery ( const std::string & sql ) const;
-    std::string fetchNext   ( const std::string & nextUri ) const;
+    detail::HttpResponse  submitQuery ( const std::string & sql ) const;
+    detail::HttpResponse  fetchNext   ( const std::string & nextUri ) const;
 };
 
 } // namespace trino

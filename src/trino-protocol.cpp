@@ -191,6 +191,37 @@ parseRows ( const JsonType * item, Page & page )
 
 // ── Public (internal) API ─────────────────────────────────────────────────────
 
+void
+collectHeaderLine ( std::vector<std::string> & headers,
+                    const std::string        & line )
+{
+    std::string s = line;
+
+    while ( ! s.empty() && (s.back() == '\n' || s.back() == '\r') )
+        s.pop_back();
+
+    if ( s.compare(0, 5, "HTTP/") == 0 ) {
+        headers.clear();
+        return;
+    }
+    if ( s.empty() )
+        return;
+
+    if ( s[0] == ' ' || s[0] == '\t' )
+    {
+        const size_t start = s.find_first_not_of(" \t");
+
+        if ( ! headers.empty() && start != std::string::npos )
+        {
+            headers.back() += ' ';
+            headers.back() += s.substr(start);
+        }
+        return;
+    }
+
+    headers.push_back(std::move(s));
+}
+
 Page
 parsePage ( const std::string & body, bool withRows )
 {

@@ -23,6 +23,21 @@ writeCallback ( char* ptr, size_t size, size_t nmemb, std::string* out )
     return size * nmemb;
 }
 
+/// libcurl header callback: collects the final response's header lines.
+size_t
+headerCallback ( char * ptr, size_t size, size_t nmemb,
+                 std::vector<std::string> * headers )
+{
+    // Exceptions must not propagate through libcurl's C frames; returning
+    // a short count makes curl_easy_perform() fail with CURLE_WRITE_ERROR.
+    try {
+        detail::collectHeaderLine(*headers, std::string(ptr, size * nmemb));
+    } catch ( ... ) {
+        return 0;
+    }
+    return size * nmemb;
+}
+
 /// RAII wrapper around a CURL easy handle.
 struct CurlHandle {
     CURL* h;
@@ -278,8 +293,8 @@ Client::~Client() = default;
 
 // ── Private transport helpers ─────────────────────────────────────────────────
 
-/** POST the SQL to /v1/statement; returns the raw JSON response body. */
-std::string
+/** POST the SQL to /v1/statement; returns the raw JSON body and headers. */
+detail::HttpResponse
 Client::submitQuery ( const std::string & sql ) const
 {
     CurlHandle  curl;
@@ -292,15 +307,17 @@ Client::submitQuery ( const std::string & sql ) const
     hdrs.add("Accept: application/json");
 
     const std::string url = uri_ + "/v1/statement";
-    std::string responseBody;
+    detail::HttpResponse response;
 
-    curl_easy_setopt(curl, CURLOPT_URL,           url.c_str());
-    curl_easy_setopt(curl, CURLOPT_POST,          1L);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS,    sql.c_str());
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(sql.size()));
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER,    hdrs.list);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCallback);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA,     &responseBody);
+    curl_easy_setopt(curl, CURLOPT_URL,            url.c_str());
+    curl_easy_setopt(curl, CURLOPT_POST,           1L);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS,     sql.c_str());
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE,  static_cast<long>(sql.size()));
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER,     hdrs.list);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION,  writeCallback);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA,      &response.body);
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, headerCallback);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA,     &response.headers);
 
     // Enable basic authentication if password is provided
     if ( ! password_.empty() ) {
@@ -318,15 +335,17 @@ Client::submitQuery ( const std::string & sql ) const
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
     if ( httpCode < 200 || httpCode >= 300 ) {
         throw TrinoException("HTTP " + std::to_string(httpCode) +
-                             " submitting query: " + responseBody);
+                             " submitting query: " + response.body);
     }
 
-    return responseBody;
+    return response;
 }
  
 
-/** GET a nextUri, retrying automatically on HTTP 503. Returns JSON body. */
-std::string
+/** GET a nextUri, retrying automatically on HTTP 503. Returns the final
+  * attempt's JSON body and headers.
+ **/
+detail::HttpResponse
 Client::fetchNext ( const std::string & nextUri ) const
 {
     // Trino returns HTTP 503 when the coordinator is under back-pressure.
@@ -342,13 +361,15 @@ Client::fetchNext ( const std::string & nextUri ) const
         hdrs.add("X-Trino-User: " + user_);
         hdrs.add("Accept: application/json");
 
-        std::string responseBody;
+        detail::HttpResponse response;
 
-        curl_easy_setopt(curl, CURLOPT_URL,           nextUri.c_str());
-        curl_easy_setopt(curl, CURLOPT_HTTPGET,       1L);
-        curl_easy_setopt(curl, CURLOPT_HTTPHEADER,    hdrs.list);
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCallback);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA,     &responseBody);
+        curl_easy_setopt(curl, CURLOPT_URL,            nextUri.c_str());
+        curl_easy_setopt(curl, CURLOPT_HTTPGET,        1L);
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER,     hdrs.list);
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION,  writeCallback);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA,      &response.body);
+        curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, headerCallback);
+        curl_easy_setopt(curl, CURLOPT_HEADERDATA,     &response.headers);
 
         // Enable basic authentication if password is provided
         if ( ! password_.empty() ) {
@@ -365,14 +386,14 @@ Client::fetchNext ( const std::string & nextUri ) const
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
 
         if ( httpCode == 200 )
-            return responseBody;
+            return response;
         if ( httpCode == 503 ) {
             std::this_thread::sleep_for(kRetryDelay);
             continue;
         }
 
         throw TrinoException("HTTP " + std::to_string(httpCode) +
-                             " fetching results: " + responseBody);
+                             " fetching results: " + response.body);
     }
 
     throw TrinoException("Exceeded maximum retry attempts polling: " + nextUri);
@@ -386,21 +407,21 @@ void
 Client::runQuery ( const std::string & sql, bool withRows,
                    const PageHandler & onPage ) const
 {
-    std::string body = submitQuery(sql);
+    detail::HttpResponse response = submitQuery(sql);
 
     while ( true )
     {
         // Throws QueryException if the page reports a failed query.
-        detail::Page page = detail::parsePage(body, withRows);
+        detail::Page page = detail::parsePage(response.body, withRows);
 
-        if ( ! onPage(body, page) )
+        if ( ! onPage(response.body, page) )
             return;
 
         // An absent or null nextUri means the coordinator has no more pages.
         if ( page.nextUri.empty() )
             return;
 
-        body = fetchNext(page.nextUri);
+        response = fetchNext(page.nextUri);
     }
 }
 
