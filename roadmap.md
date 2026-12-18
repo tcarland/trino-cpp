@@ -12,9 +12,13 @@ implementation.
 
 | API | Behavior |
 |---|---|
-| `Client::Version` | Static library version string (`"0.1.4"`, hand-synced with `CMakeLists.txt`). |
+| `Client::Version` | Static library version string (`"0.2.0"`, hand-synced with `CMakeLists.txt`). |
+| `query(sql)` | Runs a statement and returns a parsed `QueryResult` (columns, rows of `Value`, update type/count). |
+| `query(sql, handler)` | Same, but streams rows to a `RowHandler` instead of holding them in memory. |
 | `selectAll(table, limit)` | Builds `SELECT * FROM <table> [LIMIT n]` and calls `Select()`. |
-| `Select(sql)` | POSTs to `/v1/statement`, follows every `nextUri`, and returns all raw response pages joined into one JSON array string. |
+| `Select(sql)` | Returns all raw response pages joined into one JSON array string. |
+
+All methods throw `QueryException` when Trino reports a query error.
 
 Transport details:
 - A new CURL handle is created for every request.
@@ -22,8 +26,8 @@ Transport details:
 - No connect or request timeouts are set.
 - Basic auth is used when a password is provided.
 
-Not supported yet: result parsing, Trino query-error detection, parameter
-binding, DML/DDL helpers, bulk writes, cancellation, and session properties.
+Not supported yet: parameter binding, DML/DDL helpers, bulk writes,
+cancellation, and session properties.
 
 ---
 
@@ -44,6 +48,12 @@ Item 5 doesn't depend on the others and can be scheduled at any point.
 
 ### 1. Structured results and query error detection
 
+**Status: implemented** (targets 0.3.0; version bump pending). See
+[design §10 "As Built"](design-structured-results.md#10-as-built).
+Remaining: an integration run against a real Trino server, and updating
+tcmake's `trinocpp` registration so downstream projects also link
+`tcajson`.
+
 **Goal:** return parsed, typed results instead of raw JSON, and fail loudly
 when a query fails.
 
@@ -63,20 +73,19 @@ item also depends on parsing responses.
 **Design doc:** [`design-structured-results.md`](design-structured-results.md)
 
 **JSON library:** use our own `tcajson` (`../tcajson`; memory file
-`~/.agents/memory/tcajson.md`). It replaces the hand-rolled
+`~/.agents/memory/tcajson.md`). It replaced the hand-rolled
 `extractStringField()` helper. Decided:
-- **Integer precision:** `tcajson` parses every number as a `double`, so
-  integers above 2^53 lose precision (tcajson known limitation #1). Trino
-  sends `BIGINT` as a JSON number. **Decision:** fix this upstream in
-  `tcajson` first. Item 1 is blocked on that release.
-- **Build integration:** **Decision:** find `tcajson` under
-  `$TCAMAKE_PREFIX` (headers in `include/tcajson/`, library in `lib/`).
-  tcmake's built-in `tcmake_require(TCAJSON)` only searches sibling folders
-  and `/usr/include/tcajson`, so `CMakeLists.txt` needs its own lookup.
-- **Container image:** **Decision:** build on
-  `ghcr.io/tcarland/tcalibcore` (based on `tcanetpp`, includes `tcajson`).
-  The `Containerfile` now uses `tcalibcore:v26.12.05`. It needs a newer tag
-  once the `tcajson` fix is released.
+- **Integer precision:** fixed upstream in `tcajson` 2.8.0. `JsonNumber`
+  keeps the exact number text, so `BIGINT` values above 2^53 round-trip
+  exactly. `CMakeLists.txt` requires tcajson >= 2.8.0.
+- **Build integration:** find `tcajson` under `$TCMAKE_PREFIX` (headers in
+  `include/tcajson/`, library in `lib/`). The tca projects use the
+  `TCMAKE_` variable names throughout. tcmake's built-in
+  `tcmake_require(TCAJSON)` only searches sibling folders and
+  `/usr/include/tcajson`, so `CMakeLists.txt` does its own lookup.
+- **Container image:** `ghcr.io/tcarland/tcalibcore:v26.12.18` (based on
+  `tcanetpp`, includes `tcajson` 2.8.0 under `/usr`). The `Containerfile`
+  sets `TCMAKE_PREFIX=/usr`, and CI runs `make && make test`.
 - **Type handling:** `DECIMAL`, `DATE`, `TIMESTAMP` and similar types arrive
   as JSON strings, so `QueryResult` carries the Trino type name for each
   column.
@@ -87,7 +96,8 @@ item also depends on parsing responses.
 
 **Goal:** a method for `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `CREATE`, and
 `DROP` that returns `updateType` and `updateCount` from the final response
-instead of a result set. Bulk insert (item 4) builds on this.
+instead of a result set. Bulk insert (item 4) builds on this. `QueryResult`
+already captures `updateType` and `updateCount` (item 1).
 
 ### 3. Prepared statements and parameter binding
 
@@ -144,24 +154,18 @@ approach for millions of rows: write files to object storage, then run
 
 These are outside the roadmap but worth fixing along the way:
 
-- **`make install` can delete another library's headers (fix first):**
-  in `Makefile`, the `install` target mixes `TCMAKE_PREFIX` and
-  `TCAMAKE_PREFIX`, and runs
-  `rsync --delete include/ $(TCAMAKE_PREFIX)/include/tcanetpp/`. With
-  `TCAMAKE_PREFIX` set, this replaces the installed tcanetpp headers with
-  ours. It also creates `include/trinoquery` but never copies anything
-  into it. **This is now urgent:** the `tcalibcore` image sets
-  `TCAMAKE_PREFIX=/usr`, and the `Containerfile` runs `make install`, so
-  building the image deletes `/usr/include/tcanetpp/` inside it.
-
-- **README is out of date:**
-  - The binary is `build/bin/trinoquery`, not `trino-query`.
-  - The examples use the old positional URI/user/password-file arguments
-    instead of `-u`, `-U`, `-P`.
-  - The Public API section shows `selectAll()` returning
-    `trino::QueryResult`, which doesn't exist yet (item 1).
-- **Unimplemented `-q` option:** the README documents `-q/--query`, but
-  `src/main.cpp` doesn't implement it.
+- ~~**`make install` can delete another library's headers.**~~ Fixed: the
+  `install` target now uses only `TCMAKE_PREFIX` and installs our headers
+  to `$(TCMAKE_PREFIX)/include/trinoquery/`.
+- **`make install` with the default prefix:** when `TCMAKE_PREFIX` is
+  unset, the `Makefile` defaults it to `.`, so `make install` copies
+  `include/` into `./include/trinoquery/` (a nested copy of itself). The
+  `make help` text also still mentions `PREFIX` and `/usr/local`.
+- ~~**README is out of date.**~~ Updated with item 1.
+- ~~**Unimplemented `-q` option.**~~ `src/main.cpp` implements `-q/--query`.
+- **`getopt_long` result stored in `char`:** `main.cpp` stores the result
+  in `char optChar` and compares it with `EOF`. That comparison fails on
+  platforms where `char` is unsigned. It should be an `int`.
 - **Hand-synced version:** `Client::Version` is hard-coded and must be kept
   in sync with `project(... VERSION ...)` in `CMakeLists.txt`. Consider
   generating it from CMake.

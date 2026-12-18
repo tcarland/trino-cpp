@@ -1,0 +1,439 @@
+/*  Unit tests for Trino response parsing (src/trino-protocol.h) and the
+ *  public Value / QueryResult / QueryException types. No server needed:
+ *  every case feeds recorded response bodies through the same code the
+ *  Client uses.
+ */
+#include "trino-protocol.h"
+#include "trino-query.h"
+
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <limits>
+#include <string>
+#include <vector>
+
+using trino::Column;
+using trino::ProtocolException;
+using trino::QueryException;
+using trino::QueryResult;
+using trino::Row;
+using trino::Value;
+using trino::ValueError;
+using trino::detail::Page;
+using trino::detail::applyPage;
+using trino::detail::parsePage;
+
+static int  g_checks   = 0;
+static int  g_failures = 0;
+
+#define CHECK(cond)                                                           \
+    do {                                                                      \
+        ++g_checks;                                                           \
+        if ( ! (cond) ) {                                                     \
+            ++g_failures;                                                     \
+            std::cerr << __FILE__ << ":" << __LINE__ << ": CHECK failed: "    \
+                      << #cond << "\n";                                       \
+        }                                                                     \
+    } while ( 0 )
+
+#define CHECK_THROWS(ExType, expr)                                            \
+    do {                                                                      \
+        ++g_checks;                                                           \
+        bool _caught = false;                                                 \
+        try { (void)(expr); }                                                 \
+        catch ( const ExType & ) { _caught = true; }                          \
+        catch ( ... ) {}                                                      \
+        if ( ! _caught ) {                                                    \
+            ++g_failures;                                                     \
+            std::cerr << __FILE__ << ":" << __LINE__ << ": expected "         \
+                      << #ExType << " from: " << #expr << "\n";               \
+        }                                                                     \
+    } while ( 0 )
+
+
+/** Run a sequence of pages through parsePage/applyPage like Client::query. **/
+static QueryResult
+collect ( const std::vector<std::string> & bodies )
+{
+    QueryResult result;
+    for ( const auto & body : bodies )
+    {
+        Page page = parsePage(body);
+        applyPage(result, page, nullptr);
+    }
+    return result;
+}
+
+
+// ----------------------------------------------------------------------
+
+static void
+testTypesPage()
+{
+    const std::string body = R"J({
+        "id": "20261218_000001_00000_abcde",
+        "nextUri": "http://localhost:8080/v1/statement/executing/q1/y/1",
+        "columns": [
+            { "name": "b",   "type": "boolean" },
+            { "name": "i",   "type": "integer" },
+            { "name": "big", "type": "bigint" },
+            { "name": "d",   "type": "double" },
+            { "name": "dec", "type": "decimal(38,10)" },
+            { "name": "s",   "type": "varchar" },
+            { "name": "dt",  "type": "date" },
+            { "name": "arr", "type": "array(integer)" },
+            { "name": "m",   "type": "map(varchar,integer)" },
+            { "name": "n",   "type": "varchar" }
+        ],
+        "data": [
+            [ true, 42, 9007199254740993, 3.5, "12345678901234567890.0123456789",
+              "a\"b\ncaf\u00e9", "2026-12-18", [1, null, 3], {"k": 1}, null ]
+        ],
+        "stats": { "state": "RUNNING" }
+    })J";
+
+    Page page = parsePage(body);
+
+    CHECK(page.queryId == "20261218_000001_00000_abcde");
+    CHECK(page.nextUri == "http://localhost:8080/v1/statement/executing/q1/y/1");
+    CHECK(page.state == "RUNNING");
+    CHECK(page.hasColumns);
+    CHECK(page.columns.size() == 10);
+    CHECK(page.columns[4].name == "dec");
+    CHECK(page.columns[4].type == "decimal(38,10)");
+    CHECK(page.rows.size() == 1);
+
+    const Row & r = page.rows[0];
+    CHECK(r.size() == 10);
+
+    CHECK(r[0].kind() == Value::Kind::Boolean);
+    CHECK(r[0].asBool() == true);
+
+    CHECK(r[1].kind() == Value::Kind::Number);
+    CHECK(r[1].asInt64() == 42);
+
+    // 2^53 + 1: not representable as a double, must survive exactly.
+    CHECK(r[2].text() == "9007199254740993");
+    CHECK(r[2].asInt64() == INT64_C(9007199254740993));
+
+    CHECK(r[3].asDouble() == 3.5);
+
+    CHECK(r[4].kind() == Value::Kind::String);
+    CHECK(r[4].asString() == "12345678901234567890.0123456789");
+
+    CHECK(r[5].asString() == "a\"b\ncaf\xC3\xA9");   // unescaped, UTF-8
+    CHECK(r[6].asString() == "2026-12-18");
+
+    CHECK(r[7].kind() == Value::Kind::Array);
+    CHECK(r[7].text().find("null") != std::string::npos);
+    CHECK(r[8].kind() == Value::Kind::Object);
+    CHECK(r[8].text().find("\"k\"") != std::string::npos);
+
+    CHECK(r[9].isNull());
+    CHECK(r[9].kind() == Value::Kind::Null);
+    CHECK(r[9].text().empty());
+}
+
+
+static void
+testBigintExtremes()
+{
+    const std::string body = R"J({ "id": "q",
+        "columns": [ { "name": "v", "type": "bigint" } ],
+        "data": [ [9223372036854775807], [-9223372036854775808], [0] ] })J";
+
+    QueryResult res = collect({ body });
+
+    CHECK(res.rows.size() == 3);
+    CHECK(res.rows[0][0].asInt64() == std::numeric_limits<int64_t>::max());
+    CHECK(res.rows[1][0].asInt64() == std::numeric_limits<int64_t>::min());
+    CHECK(res.rows[0][0].text() == "9223372036854775807");
+    CHECK(res.rows[2][0].asInt64() == 0);
+}
+
+
+static void
+testDoubles()
+{
+    const std::string body = R"J({ "id": "q",
+        "columns": [ { "name": "v", "type": "double" } ],
+        "data": [ ["NaN"], ["Infinity"], ["-Infinity"], [1.0E-7], [-2.5] ] })J";
+
+    QueryResult res = collect({ body });
+
+    CHECK(res.rows.size() == 5);
+    CHECK(std::isnan(res.rows[0][0].asDouble()));
+    CHECK(res.rows[1][0].asDouble() == std::numeric_limits<double>::infinity());
+    CHECK(res.rows[2][0].asDouble() == -std::numeric_limits<double>::infinity());
+    CHECK(res.rows[3][0].asDouble() == 1.0e-7);
+    CHECK(res.rows[4][0].asDouble() == -2.5);
+}
+
+
+static void
+testPaging()
+{
+    // Typical sequence: queued (no columns), columns with no data, data
+    // pages, then a final page without nextUri.
+    const std::vector<std::string> bodies = {
+        R"J({ "id": "q2", "nextUri": "http://h/1", "stats": { "state": "QUEUED" } })J",
+        R"J({ "id": "q2", "nextUri": "http://h/2",
+             "columns": [ { "name": "a", "type": "integer" },
+                          { "name": "b", "type": "varchar" } ] })J",
+        R"J({ "id": "q2", "nextUri": "http://h/3",
+             "columns": [ { "name": "a", "type": "integer" },
+                          { "name": "b", "type": "varchar" } ],
+             "data": [ [1, "x"], [2, null] ] })J",
+        R"J({ "id": "q2", "nextUri": "http://h/4", "data": [] })J",
+        R"J({ "id": "q2",
+             "columns": [ { "name": "a", "type": "integer" },
+                          { "name": "b", "type": "varchar" } ],
+             "data": [ [3, "z"] ], "stats": { "state": "FINISHED" } })J"
+    };
+
+    Page first = parsePage(bodies[0]);
+    CHECK(! first.hasColumns);
+    CHECK(first.nextUri == "http://h/1");
+
+    Page last = parsePage(bodies.back());
+    CHECK(last.nextUri.empty());
+    CHECK(last.state == "FINISHED");
+
+    QueryResult res = collect(bodies);
+
+    CHECK(res.queryId == "q2");
+    CHECK(res.columns.size() == 2);
+    CHECK(res.rows.size() == 3);
+    CHECK(res.rows[0][0].asInt64() == 1);
+    CHECK(res.rows[1][1].isNull());
+    CHECK(res.rows[2][1].asString() == "z");
+    CHECK(res.columnIndex("b") == 1);
+    CHECK(res.columnIndex("missing") == -1);
+    CHECK(! res.updateType.has_value());
+}
+
+
+static void
+testNullNextUri()
+{
+    Page page = parsePage(R"J({ "id": "q", "nextUri": null })J");
+    CHECK(page.nextUri.empty());
+}
+
+
+static void
+testUpdate()
+{
+    QueryResult res = collect({
+        R"J({ "id": "q3", "nextUri": "http://h/1" })J",
+        R"J({ "id": "q3", "updateType": "INSERT",
+             "columns": [ { "name": "rows", "type": "bigint" } ],
+             "data": [ [5] ], "updateCount": 5 })J"
+    });
+
+    CHECK(res.updateType.has_value() && *res.updateType == "INSERT");
+    CHECK(res.updateCount.has_value() && *res.updateCount == 5);
+    CHECK(res.rows.size() == 1);
+}
+
+
+static void
+testQueryErrors()
+{
+    const std::string withLocation = R"J({ "id": "q4",
+        "stats": { "state": "FAILED" },
+        "error": {
+            "message": "line 1:15: Table 'tpch.sf1.nope' does not exist",
+            "errorCode": 46,
+            "errorName": "TABLE_NOT_FOUND",
+            "errorType": "USER_ERROR",
+            "errorLocation": { "lineNumber": 1, "columnNumber": 15 }
+        } })J";
+
+    bool caught = false;
+    try {
+        parsePage(withLocation);
+    } catch ( const QueryException & ex ) {
+        caught = true;
+        CHECK(ex.queryId() == "q4");
+        CHECK(ex.errorName() == "TABLE_NOT_FOUND");
+        CHECK(ex.errorCode() == 46);
+        CHECK(ex.errorType() == "USER_ERROR");
+        CHECK(ex.line() == 1);
+        CHECK(ex.column() == 15);
+        CHECK(ex.message() == "line 1:15: Table 'tpch.sf1.nope' does not exist");
+        CHECK(std::string(ex.what()) ==
+              "TABLE_NOT_FOUND: line 1:15: Table 'tpch.sf1.nope' does not exist "
+              "(query q4, line 1:15)");
+    }
+    CHECK(caught);
+
+    // No location; error detected even when rows are not being converted.
+    const std::string noLocation = R"J({ "id": "q5",
+        "error": { "message": "Query exceeded maximum time limit",
+                   "errorCode": 131075, "errorName": "EXCEEDED_TIME_LIMIT",
+                   "errorType": "INSUFFICIENT_RESOURCES" } })J";
+
+    caught = false;
+    try {
+        parsePage(noLocation, false);
+    } catch ( const QueryException & ex ) {
+        caught = true;
+        CHECK(ex.line() == -1);
+        CHECK(ex.column() == -1);
+        CHECK(std::string(ex.what()) ==
+              "EXCEEDED_TIME_LIMIT: Query exceeded maximum time limit (query q5)");
+    }
+    CHECK(caught);
+
+    // Error on a later page; QueryException is still a TrinoException.
+    CHECK_THROWS(trino::TrinoException, collect({
+        R"J({ "id": "q6", "nextUri": "http://h/1" })J",
+        R"J({ "id": "q6", "error": { "message": "boom", "errorCode": 1,
+             "errorName": "GENERIC_INTERNAL_ERROR", "errorType": "INTERNAL_ERROR" } })J"
+    }));
+}
+
+
+static void
+testProtocolErrors()
+{
+    CHECK_THROWS(ProtocolException, parsePage(""));
+    CHECK_THROWS(ProtocolException, parsePage("<html>502 Bad Gateway</html>"));
+    CHECK_THROWS(ProtocolException, parsePage(R"J({ "id": "q", )J"));
+    CHECK_THROWS(ProtocolException, parsePage(R"J([ { "id": "q" } ])J"));
+    CHECK_THROWS(ProtocolException, parsePage(R"J({ "id": 7 })J"));
+    CHECK_THROWS(ProtocolException, parsePage(R"J({ "id": "q", "columns": {} })J"));
+    CHECK_THROWS(ProtocolException, parsePage(R"J({ "id": "q", "columns": [ 1 ] })J"));
+    CHECK_THROWS(ProtocolException, parsePage(R"J({ "id": "q", "data": [ 1 ] })J"));
+    CHECK_THROWS(ProtocolException, parsePage(R"J({ "id": "q", "updateCount": 1.5 })J"));
+
+    // Row data before any column metadata.
+    CHECK_THROWS(ProtocolException, collect({ R"J({ "id": "q", "data": [ [1] ] })J" }));
+
+    // Row length doesn't match the columns.
+    CHECK_THROWS(ProtocolException, collect({
+        R"J({ "id": "q", "columns": [ { "name": "a", "type": "integer" } ],
+             "data": [ [1, 2] ] })J" }));
+
+    // A non-JSON body is reported with a snippet, not the whole body.
+    try {
+        parsePage(std::string(1000, 'x'));
+    } catch ( const ProtocolException & ex ) {
+        CHECK(std::string(ex.what()).size() < 400);
+    }
+}
+
+
+static void
+testWithoutRows()
+{
+    Page page = parsePage(R"J({ "id": "q", "nextUri": "http://h/2",
+        "columns": [ { "name": "a", "type": "integer" } ],
+        "data": [ [1], [2] ] })J", false);
+
+    CHECK(page.rows.empty());
+    CHECK(page.hasColumns);
+    CHECK(page.nextUri == "http://h/2");
+}
+
+
+static void
+testRowHandler()
+{
+    const std::string body = R"J({ "id": "q7",
+        "columns": [ { "name": "a", "type": "integer" } ],
+        "data": [ [1], [2], [3], [4] ] })J";
+
+    // Streaming: rows go to the handler, not the result.
+    {
+        QueryResult          result;
+        std::vector<int64_t> seen;
+        trino::RowHandler    handler = [&seen] ( const std::vector<Column> & cols, const Row & row ) {
+            CHECK(cols.size() == 1);
+            seen.push_back(row[0].asInt64());
+            return true;
+        };
+
+        Page page = parsePage(body);
+        CHECK(applyPage(result, page, &handler));
+        CHECK(seen.size() == 4);
+        CHECK(result.rows.empty());
+        CHECK(result.columns.size() == 1);
+        CHECK(result.queryId == "q7");
+    }
+
+    // Early stop after two rows.
+    {
+        QueryResult        result;
+        int                calls = 0;
+        trino::RowHandler  handler = [&calls] ( const std::vector<Column> &, const Row & ) {
+            return ++calls < 2;
+        };
+
+        Page page = parsePage(body);
+        CHECK(! applyPage(result, page, &handler));
+        CHECK(calls == 2);
+    }
+}
+
+
+static void
+testValueConversions()
+{
+    const Value null;
+    const Value num(Value::Kind::Number, "1.5");
+    const Value exp(Value::Kind::Number, "1e3");
+    const Value big(Value::Kind::Number, "9223372036854775808");
+    const Value huge(Value::Kind::Number, "1e400");
+    const Value str(Value::Kind::String, "42");
+    const Value boo(Value::Kind::Boolean, "false");
+
+    CHECK_THROWS(ValueError, null.asInt64());
+    CHECK_THROWS(ValueError, null.asDouble());
+    CHECK_THROWS(ValueError, null.asBool());
+    CHECK_THROWS(ValueError, null.asString());
+
+    CHECK_THROWS(ValueError, num.asInt64());
+    CHECK_THROWS(ValueError, exp.asInt64());
+    CHECK_THROWS(ValueError, big.asInt64());
+    CHECK_THROWS(ValueError, huge.asDouble());
+    CHECK_THROWS(ValueError, str.asInt64());     // strings are not coerced
+    CHECK_THROWS(ValueError, str.asDouble());
+    CHECK_THROWS(ValueError, boo.asString());
+    CHECK_THROWS(ValueError, num.asBool());
+
+    CHECK(num.asDouble() == 1.5);
+    CHECK(exp.asDouble() == 1000.0);
+    CHECK(boo.asBool() == false);
+    CHECK(str.asString() == "42");
+
+    // A Null value never carries text.
+    CHECK(Value(Value::Kind::Null, "junk").text().empty());
+
+    // ValueError is a TrinoException.
+    CHECK_THROWS(trino::TrinoException, null.asInt64());
+}
+
+
+// ----------------------------------------------------------------------
+
+int
+main()
+{
+    testTypesPage();
+    testBigintExtremes();
+    testDoubles();
+    testPaging();
+    testNullNextUri();
+    testUpdate();
+    testQueryErrors();
+    testProtocolErrors();
+    testWithoutRows();
+    testRowHandler();
+    testValueConversions();
+
+    std::cout << (g_checks - g_failures) << "/" << g_checks << " checks passed\n";
+    return g_failures == 0 ? 0 : 1;
+}

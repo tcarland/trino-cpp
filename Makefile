@@ -3,7 +3,6 @@
 # Date:   2026-07-03
 
 TCMAKE_BUILD  := ../tcmake/bin/tcmake_build.sh
-TCMAKE_PREFIX ?= $(TCMAKE_PREFIX)
 RSYNC         := rsync -av
 MKDIR         := mkdir -p
 

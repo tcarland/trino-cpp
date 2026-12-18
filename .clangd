@@ -1,0 +1,10 @@
+CompileFlags:
+  Add:
+    - "--include-directory=./include"
+    - "--include-directory=../tcanetpp/include"
+    - "--include-directory=../tcajson/include"
+    - "-xc++"
+    - "-DUSE_PTHREADS"
+    - "-DUSE_LIBRT"
+Diagnostics:
+  UnusedIncludes: None

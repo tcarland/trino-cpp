@@ -4,9 +4,9 @@ Roadmap item 1 ([`roadmap.md`](roadmap.md)).
 
 | | |
 |---|---|
-| Status | Draft |
-| Target version | 0.2.0 |
-| Blocked on | `tcajson` release with exact large-integer support (see [Dependencies](#dependencies)) |
+| Status | Implemented (see [§10 As built](#10-as-built)) |
+| Target version | 0.3.0 (0.2.0 was already released) |
+| Requires | `tcajson` >= 2.8.0 (lossless `JsonNumber`) |
 
 ---
 
@@ -284,77 +284,53 @@ time.
 
 ### 6.1 tcajson large-integer fix (upstream, prerequisite)
 
-Today `tcajson` parses every number as a `double`, so `BIGINT` values
-above 2^53 lose precision. You're fixing this upstream. This design only
-needs the following from that release:
+**Done:** `tcajson` v2.8.0 made `JsonNumber` lossless. It keeps the exact
+number text (`text()`, and `toString()` returns it verbatim) and adds exact
+accessors (`asInt64()`, `asUInt64()`, `decimal()`). Existing
+`JSON_NUMBER` -> `JsonNumber*` casts keep working.
 
-- For a parsed `JSON_NUMBER`, a way to get the **exact numeric literal
-  text** as it appeared in the input, or an exact `int64_t` for integer
-  literals. Either is enough; `Value` stores the text and converts it itself.
-- Existing consumers that cast `JSON_NUMBER` items to `JsonNumber*` keep
-  working (tcajson limitation #1's constraint).
-
-Set the minimum `tcajson` version in `CMakeLists.txt` (§6.2) to that
-release. The version is in `TCAJSON_VERSION` in `JSON.h`; the current
-version is `v2.7.1`.
+`CMakeLists.txt` requires `tcajson` >= 2.8.0.
 
 ### 6.2 Build integration
 
-**Decision:** find `tcajson` under the install prefix:
-`$TCAMAKE_PREFIX/include/tcajson/` and `$TCAMAKE_PREFIX/lib/libtcajson.a`.
+**Decision:** find `tcajson` under `$TCMAKE_PREFIX`
+(`include/tcajson/` and `lib/libtcajson.a`). The tca projects now use the
+`TCMAKE_` variable names throughout.
 
 tcmake's built-in `tcmake_require(TCAJSON)` can't be used: it only searches
 sibling source folders (`../tcajson`) and then `/usr/include/tcajson`, and
-never the prefix. Instead, add an explicit lookup to `CMakeLists.txt`:
+never the prefix. `CMakeLists.txt` does an explicit lookup instead:
 
 ```cmake
-# -- Dependency: tcajson (installed under the tca prefix) -----------------
+set(TCAJSON_MIN_VERSION 2.8.0)
 
-if(NOT DEFINED TCAMAKE_PREFIX)
-    if(DEFINED ENV{TCAMAKE_PREFIX})
-        set(TCAMAKE_PREFIX "$ENV{TCAMAKE_PREFIX}")
-    elseif(DEFINED ENV{TCMAKE_PREFIX})
-        set(TCAMAKE_PREFIX "$ENV{TCMAKE_PREFIX}")
-    endif()
+if(NOT DEFINED TCMAKE_PREFIX AND DEFINED ENV{TCMAKE_PREFIX})
+    set(TCMAKE_PREFIX "$ENV{TCMAKE_PREFIX}")
 endif()
 
-find_path(TCAJSON_INCLUDE_DIR tcajson/JSON.h
-    HINTS ${TCAMAKE_PREFIX}/include)
-find_library(TCAJSON_LIBRARY tcajson
-    HINTS ${TCAMAKE_PREFIX}/lib)
+find_path(TCAJSON_INCLUDE_DIR tcajson/JSON.h HINTS ${TCMAKE_PREFIX}/include)
+find_library(TCAJSON_LIBRARY tcajson         HINTS ${TCMAKE_PREFIX}/lib)
 
-if(NOT TCAJSON_INCLUDE_DIR OR NOT TCAJSON_LIBRARY)
-    message(FATAL_ERROR
-        "tcajson not found. Install it with "
-        "'TCAMAKE_PREFIX=<prefix> make install' in ../tcajson and set "
-        "TCAMAKE_PREFIX (currently '${TCAMAKE_PREFIX}').")
-endif()
+# FATAL_ERROR if either is missing, or if TCAJSON_VERSION (read from
+# JSON.h with file(STRINGS)) is below TCAJSON_MIN_VERSION.
 
 add_library(tcajson::tcajson STATIC IMPORTED)
 set_target_properties(tcajson::tcajson PROPERTIES
     IMPORTED_LOCATION             "${TCAJSON_LIBRARY}"
     INTERFACE_INCLUDE_DIRECTORIES "${TCAJSON_INCLUDE_DIR}")
 
-# after tcmake_add_library(trino-query ...)
 target_link_libraries(trino-query PRIVATE tcajson::tcajson)
 ```
 
 - Sources include `<tcajson/JSON.h>`, not `<JSON.h>`, so the generic name
-  `JSON.h` can't collide with other headers. tcajson's own internal
-  includes are quoted and resolve relative to `JSON.h`.
+  `JSON.h` can't collide with other headers.
 - `PRIVATE` keeps tcajson's include path out of consumers' builds. CMake
   still passes `libtcajson.a` to the linker for consumers of the static
   `libtrino-query.a`, in the right order.
-- The minimum-version check (§6.1) compares `TCAJSON_VERSION` from the
-  found `JSON.h`, read with `file(STRINGS ...)` at configure time.
 - `find_path` / `find_library` also search the normal system paths after
   the `HINTS`, so a `/usr` install (as in the container) works too.
-
-**Prefix variable names.** The tca projects use two names:
-`TCAMAKE_PREFIX` (tcamake: tcajson's install, our `Makefile`) and
-`TCMAKE_PREFIX` (tcmake, and our `Containerfile`). The snippet above
-prefers `TCAMAKE_PREFIX` and falls back to `TCMAKE_PREFIX`. See
-[Open Questions](#9-open-questions).
+- The lookup results are cached. After changing `TCMAKE_PREFIX`, run
+  `make distclean` (or clear `TCAJSON_INCLUDE_DIR` / `TCAJSON_LIBRARY`).
 
 ### 6.3 Downstream and CI impact
 
@@ -362,20 +338,15 @@ prefers `TCAMAKE_PREFIX` and falls back to `TCMAKE_PREFIX`. See
   `TRINOCPP` workspace feature with `LIB trino-query` only. Projects that
   link the static `libtrino-query.a` that way also need `-ltcajson` after
   it. They should add `tcmake_require(TCAJSON)`, or we should update the
-  `trinocpp` registration in tcmake.
-- **Containerfile / CI:** **Decision:** the build image is now
-  `ghcr.io/tcarland/tcalibcore` (based on `tcanetpp`). It installs `tcajson`
-  to `/usr` and sets `TCAMAKE_PREFIX=/usr`, so the §6.2 lookup works with no
-  extra steps. The `Containerfile` uses tag `v26.12.05`.
-  - `tcalibcore` currently pins `TCAJSON_VERSION=2.7.1`. Once the
-    large-integer fix is released, `tcalibcore` needs a new tag with the
-    bumped `TCAJSON_VERSION`, and our `FROM` line must move to that tag.
-    Until then, a 0.2.0 build in CI will fail the minimum-version check
-    (§6.1).
+  `trinocpp` registration in tcmake. **Still open.**
+- **Containerfile / CI:** **Done.** The build image is
+  `ghcr.io/tcarland/tcalibcore:v26.12.18`, which installs `tcajson` 2.8.0 to
+  `/usr`. CI now runs `make test` after `make`.
 
 ## 7. Testing
 
-There's no test target yet. Add one with this work:
+The unit-test target `trino-protocol-test` (`test/trino-protocol-test.cpp`)
+was added with this work and runs via `make test`. Coverage:
 
 - **Unit tests (no server):** feed recorded page bodies through the same
   parse and convert path. To make that possible without a server, the
@@ -401,35 +372,88 @@ There's no test target yet. Add one with this work:
 
 ## 8. Rollout
 
-1. Release `tcajson` with the large-integer fix and install it under
-   `$TCAMAKE_PREFIX`.
-2. Fix the `Makefile` `install` target (see the roadmap's
-   [Other Issues](roadmap.md#other-issues-found)) before anyone installs
-   0.2.0.
-3. Add the tcajson build lookup (§6.2) and the test target.
-4. Implement `runQuery()`, error detection and `Select()` on top of it.
-   This alone fixes the silent-failure bug.
-5. Add `Value`, `QueryResult`, and both `query()` overloads.
-6. Update `src/main.cpp` to use `query()`, print a table, and report
-   `QueryException` details.
-7. Update the README (API section, NULL handling, binary name, CLI
-   arguments) and bump the version to 0.2.0 in `CMakeLists.txt` and
-   `Client::Version`.
-8. Release a `tcalibcore` tag that includes the new `tcajson`, move the
-   `Containerfile` `FROM` line to it, and update tcmake's `trinocpp`
-   registration (§6.3).
+1. ~~Release `tcajson` with the large-integer fix.~~ Done (v2.8.0).
+2. ~~Fix the `Makefile` `install` target.~~ Done (moved to `TCMAKE_PREFIX`,
+   installs to `include/trinoquery/`).
+3. ~~Add the tcajson build lookup (§6.2) and the test target.~~ Done.
+4. ~~Implement `runQuery()`, error detection and `Select()` on top of it.~~
+   Done.
+5. ~~Add `Value`, `QueryResult`, and both `query()` overloads.~~ Done.
+6. ~~Update `src/main.cpp` to use `query()`, print a table, and report
+   `QueryException` details.~~ Done.
+7. ~~Update the README.~~ Done. **Remaining:** bump the version to 0.3.0
+   in `CMakeLists.txt` and `Client::Version` at release time.
+8. ~~Move the `Containerfile` to a `tcalibcore` tag with the new
+   `tcajson`.~~ Done (`v26.12.18`). **Remaining:** update tcmake's
+   `trinocpp` registration (§6.3).
 
 ## 9. Open Questions
 
 1. **`Select()` naming:** keep it, rename to `select()`, or deprecate it in
-   favor of `query()`? The design keeps it unchanged.
-2. **Prefix variable:** is accepting both `TCAMAKE_PREFIX` and
-   `TCMAKE_PREFIX` (preferring `TCAMAKE_PREFIX`) acceptable, or should one
-   name be standardized across the tca projects?
-3. **Typed accessor failures:** `asInt64()` etc. throw `ValueError`. An
-   alternative is returning `std::optional`, but then a NULL and a failed
-   conversion look the same. Throwing is proposed.
-4. **Nested types:** is JSON text for `ARRAY` / `MAP` / `ROW` enough for
-   0.2.0, or do you want nested `Value` trees now?
-5. **Upstream API shape:** once the tcajson fix is designed, confirm which
-   accessor (exact literal text or `int64_t`) §5.2 should use.
+   favor of `query()`? It's unchanged for now.
+2. ~~**Prefix variable.**~~ Resolved: `TCMAKE_PREFIX` everywhere.
+3. **Typed accessor failures:** `asInt64()` etc. throw `ValueError`
+   (implemented). An `std::optional` variant could be added later if
+   callers want it.
+4. **Nested types:** JSON text for `ARRAY` / `MAP` / `ROW` is what shipped.
+   Nested `Value` trees can be added later without breaking the API.
+5. ~~**Upstream API shape.**~~ Resolved: `JsonNumber::toString()` returns the
+   exact text, which is all `Value` needs.
+
+## 10. As Built
+
+The implementation follows this design. Differences from the draft above:
+
+**Files**
+
+| File | Contents |
+|---|---|
+| `include/trino-query.h` | Public API: exceptions, `Column`, `Value`, `Row`, `QueryResult`, `RowHandler`, `Client`. No tcajson includes. |
+| `src/trino-protocol.h` / `.cpp` | Internal (not installed): `detail::Page`, `detail::parsePage()`, `detail::applyPage()`. The only code that uses tcajson. |
+| `src/trino-query.cpp` | Transport (libcurl), `Client::runQuery()`, the public methods, and the `Value` / `QueryResult` / `QueryException` implementations. |
+| `test/trino-protocol-test.cpp` | Unit tests (113 checks) on recorded response bodies. Run with `make test`. |
+
+**Differences**
+
+- **Parsing is separate from paging (§5.1, §7).** Instead of a
+  `PageHandler` over `tcajson::JsonObject`, `detail::parsePage(body,
+  withRows)` converts a whole page into a plain `detail::Page` struct, and
+  `detail::applyPage()` merges it into a `QueryResult` (or streams it to a
+  `RowHandler`). `Client::runQuery()` only does transport and paging. This
+  makes the parser testable without a server and keeps tcajson out of every
+  header. `detail::Page` is forward-declared in the public header only
+  because `runQuery()`'s private callback type names it.
+- **`RowHandler` is namespace-level** (`trino::RowHandler`), not
+  `Client::RowHandler`.
+- **`Select()` / `selectAll()` parse pages with `withRows = false`.** They
+  still detect errors and find `nextUri`, but skip converting rows they
+  don't use.
+- **`Value` additions:** a public `Value(Kind, text)` constructor (also
+  useful for item 3's parameter binding) and `Value::KindName()`.
+- **Strictness of typed accessors:**
+  - `asInt64()` accepts only plain integer literals; `"1e3"` and `"1.0"`
+    throw. Trino always sends integer types that way.
+  - Strings are never coerced: `asInt64()` on the string `"42"` (e.g. a
+    `DECIMAL`) throws.
+  - `asDouble()` treats both overflow and underflow as errors.
+- **`QueryException` also exposes `message()`**, Trino's raw message without
+  the formatted prefix and suffix.
+- **Container values are single-line, not compact.** `ARRAY` / `MAP` /
+  `ROW` text is tcajson's `toString()` output, e.g. `[ "a", "b" ]`. It's
+  valid JSON, just with spaces.
+- **CLI:** `trinoquery` now prints a table by default. The new
+  `-j/--json` flag prints the raw pages as before.
+
+**Verification**
+
+- Built warning-free with `-Wall -Wextra` (GCC 13.3) against `tcajson`
+  2.8.0.
+- Unit tests: 113/113 pass, also under ASan + UBSan (LeakSanitizer can't
+  run in the agent sandbox).
+- `CMakeLists.txt` rejects `tcajson` 2.7.1 with a clear error.
+- End to end, `trinoquery` was run against a throwaway fake coordinator
+  over HTTP:
+  - multi-page paging and an HTTP 503 retry;
+  - `BIGINT` max printed exactly;
+  - a `TABLE_NOT_FOUND` error exited 1 in both table and `--json` mode.
+- **Not yet run against a real Trino server** (§7 integration).

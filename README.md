@@ -16,36 +16,55 @@ embedding Trino queries in a C++ application.
 | C++ compiler | GCC 9 / Clang 9 / MSVC 2019+ | |
 | CMake | 3.14+ | |
 | libcurl | any recent | `libcurl-dev` (Debian/Ubuntu) or `libcurl-devel` (RHEL/Fedora) |
+| tcajson | 2.8.0+ | Installed under `$TCMAKE_PREFIX` (`include/tcajson/`, `lib/`) |
+| tcmake | | Expected at `../tcmake` (or set `TCMAKE_HOME`) |
+
+`CMakeLists.txt` looks for `tcajson/JSON.h` and `libtcajson` under
+`TCMAKE_PREFIX` (CMake cache variable or environment variable) and fails at
+configure time if tcajson is missing or older than 2.8.0. tcajson 2.8.0 is
+required for lossless `BIGINT` handling. The `ghcr.io/tcarland/tcalibcore`
+container image already provides it under `/usr`.
 
 ---
 
 ## Build
 
 ```bash
+export TCMAKE_PREFIX=/usr/local     # where tcajson is installed
 
-# via cmake
-cmake -S . -B build
-cmake --build build
-rm -rf build && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release 2>&1 && cmake --build build --parallel 2>&1
-# use the wrapper
-make
+# use the tcmake wrapper
+make            # configure and build
+make test       # build and run the unit tests
+make install    # install to $TCMAKE_PREFIX
+
+# or via cmake directly
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+(cd build && ctest --output-on-failure)
 ```
 
 The library is written to `build/lib/libtrino-query`.
-The binary is written to  `build/bin/trino-query`.
+The binary is written to  `build/bin/trinoquery`.
+
+`make install` copies the binary to `$TCMAKE_PREFIX/bin`, the library to
+`$TCMAKE_PREFIX/lib`, and the public headers to
+`$TCMAKE_PREFIX/include/trinoquery/`. The library links tcajson privately,
+but because `libtrino-query` is a static library, applications that link
+it must also link `-ltcajson` and `-lcurl`.
 
 ---
 
 ## Usage
 
 ```sh
-Usage: ./build/bin/trinoquery [-u:U:P:q:] <catalog> <schema> <table> [limit]
-       ./build/bin/trinoquery [-u:U:P:] -q <query> <catalog> <schema>
+Usage: ./build/bin/trinoquery [-u:U:P:j] <catalog> <schema> <table> [limit]
+       ./build/bin/trinoquery [-u:U:P:j] -q <query> <catalog> <schema>
   -h | --help           :  Show usage info and exit.
   -u | --uri    <uri>   :  Trino coordinator base URI  (e.g. http://localhost:8080)
   -U | --user   <name>  :  Username for basic authentication. Default: trino
   -P | --pwfile <file>  :  Path to file containing the password. Default: .trino_password
   -q | --query  <stmt>  :  Execute custom SQL query instead of SELECT * FROM <table>
+  -j | --json           :  Print the raw Trino response pages instead of a table
    catalog              :  Trino catalog name
    schema               :  Trino schema / database name
    table                :  Table to query (SELECT * FROM <table>)
@@ -53,6 +72,8 @@ Usage: ./build/bin/trinoquery [-u:U:P:q:] <catalog> <schema> <table> [limit]
 ```
 
 ### Examples
+
+`-u` is required. The password file must exist and be non-empty.
 
 First, create a password file:
 
@@ -63,26 +84,42 @@ chmod 600 ~/.trino_password
 
 Query all rows from the TPCH `orders` table with authentication:
 ```bash
-./build/bin/trino-query http://localhost:8080 tpch sf1 orders myuser ~/.trino_password
+./build/bin/trinoquery -u http://localhost:8080 -U myuser -P ~/.trino_password tpch sf1 orders
 ```
 
 Limit to the first 20 rows:
 ```bash
-./build/bin/trino-query http://localhost:8080 tpch sf1 orders myuser ~/.trino_password 20
+./build/bin/trinoquery -u http://localhost:8080 -U myuser -P ~/.trino_password tpch sf1 orders 20
+```
+
+Run a custom query:
+```bash
+./build/bin/trinoquery -u http://localhost:8080 -U myuser -P ~/.trino_password \
+    -q "SELECT name, regionkey FROM nation WHERE regionkey = 1" tpch tiny
+```
+
+Print the raw JSON response pages instead of a table:
+```bash
+./build/bin/trinoquery -u http://localhost:8080 -P ~/.trino_password -j tpch tiny nation 5
 ```
 
 Sample output:
 ```
-Querying tpch.sf1.orders (LIMIT 20) ...
-
-+------------+-------------+---------------+-------------+...
-| orderkey   | custkey     | orderstatus   | totalprice  |...
-+------------+-------------+---------------+-------------+...
-| 1          | 370         | O             | 172799.49   |...
-| 2          | 781         | O             | 38426.09    |...
++----------+---------+-------------+------------+...
+| orderkey | custkey | orderstatus | totalprice |...
++----------+---------+-------------+------------+...
+| 1        | 370     | O           | 172799.49  |...
+| 2        | 781     | O           | 38426.09   |...
 ...
-+------------+-------------+---------------+-------------+...
++----------+---------+-------------+------------+...
 20 row(s)
+```
+
+SQL NULLs print as `NULL`. Statements without a result set print their
+update type and count, e.g. `INSERT: 3 row(s)`. If Trino reports a query
+error, the CLI prints it and exits with status 1:
+```
+Query failed: TABLE_NOT_FOUND: line 1:15: Table 'tpch.tiny.nope' does not exist (query 20261218_000000_00001_abcde, line 1:15)
 ```
 
 ---
@@ -126,8 +163,13 @@ sequenceDiagram
 |---|---|
 | `columns` | Array of `{name, type}` objects; present once the query is analysed |
 | `data` | 2-D array of row values; present while the query is executing |
+| `id` | Query ID |
 | `nextUri` | URL to GET for the next page; absent when the query is complete |
-| `error` | Present on query failure; contains `errorName` and `message` |
+| `updateType`, `updateCount` | Present for DML/DDL statements |
+| `error` | Present on query failure (Trino still returns HTTP 200); contains `message`, `errorName`, `errorCode`, `errorType`, and optionally `errorLocation` |
+
+Responses are parsed with tcajson. Numbers keep their exact text, so
+`BIGINT` values above 2^53 are not rounded.
 
 ---
 
@@ -135,25 +177,102 @@ sequenceDiagram
 ```
 trino-cpp/
 ├── CMakeLists.txt
+├── Makefile                   # tcmake wrapper (build, test, install)
 ├── include/
-│   └── trino-query.h      # Public API: trino::Client, QueryResult, Column
-└── src/
-    ├── trino-query.cpp    # REST client implementation
-    └── main.cpp           # CLI entry point / formatted table printer
+│   └── trino-query.h          # Public API: Client, QueryResult, Value, exceptions
+├── src/
+│   ├── trino-query.cpp        # REST transport, paging, public API implementation
+│   ├── trino-protocol.h       # Internal: response page parsing (not installed)
+│   ├── trino-protocol.cpp     # Internal: tcajson-based page parser
+│   └── main.cpp               # trinoquery CLI / table printer
+└── test/
+    └── trino-protocol-test.cpp  # Unit tests on recorded responses (make test)
 ```
 
 
 ### Public API
+
+Call `curl_global_init()` once at program start (and
+`curl_global_cleanup()` at exit) before using `trino::Client`.
+
 ```cpp
+#include <trino-query.h>
+
 // Construct a client bound to a coordinator, catalog, and schema.
-trino::Client client("http://localhost:8080", "tpch", "sf1");
+trino::Client client("http://localhost:8080", "tpch", "sf1", "myuser", password);
 
-// Run SELECT * FROM orders LIMIT 100
-trino::QueryResult result = client.selectAll("orders", 100);
+try {
+    trino::QueryResult result = client.query("SELECT nationkey, name FROM nation");
 
-// result.columns  → vector of {name, type}
-// result.rows     → vector of rows, each row a vector of strings
+    // result.queryId                -> Trino query ID
+    // result.columns                -> vector of {name, type}, e.g. {"name", "varchar(25)"}
+    // result.rows                   -> vector of rows; each row is a vector of trino::Value
+    // result.updateType/updateCount -> set for DML/DDL statements
+
+    int nameCol = result.columnIndex("name");
+    for ( const trino::Row & row : result.rows ) {
+        int64_t key = row[0].asInt64();
+        std::string name = row[nameCol].isNull() ? "(null)" : row[nameCol].asString();
+    }
+}
+catch ( const trino::QueryException & ex ) {
+    // Trino reported a failure: ex.errorName(), ex.errorCode(), ex.errorType(),
+    // ex.message(), ex.queryId(), ex.line(), ex.column()
+}
+catch ( const trino::TrinoException & ex ) {
+    // transport/HTTP failure, or ProtocolException for an unreadable response
+}
 ```
 
-All cell values are normalised to `std::string`: `NULL` cells become the
-literal string `"NULL"`.
+#### Values
+
+Each cell is a `trino::Value` holding the JSON kind sent by Trino
+(`Null`, `Boolean`, `Number`, `String`, `Array`, `Object`) and its exact
+text:
+
+| Method | Behavior |
+|---|---|
+| `isNull()` | True for SQL NULL. NULL is never confused with the string `'NULL'`. |
+| `text()` | Exact text: numeric literal as sent, unescaped string contents, or single-line JSON for `ARRAY` / `MAP` / `ROW` (e.g. `[ "a", "b" ]`). Empty for NULL. |
+| `asInt64()` | Exact integer from an integer-literal `Number` (full `BIGINT` range). |
+| `asDouble()` | `Number`, or the strings `"NaN"`, `"Infinity"`, `"-Infinity"` used for `REAL` / `DOUBLE`. |
+| `asBool()` | `Boolean` only. |
+| `asString()` | `String` only. |
+
+The typed accessors throw `trino::ValueError` on NULL, on the wrong kind,
+or on out-of-range values. Strings are never coerced: `DECIMAL`, `DATE`,
+`TIMESTAMP`, and similar types arrive as strings, so read them with
+`asString()` / `text()` and use the column's Trino type to interpret them.
+
+#### Streaming
+
+To avoid holding a large result in memory, pass a `trino::RowHandler`.
+Rows are delivered in order; return `false` to stop fetching more pages.
+
+```cpp
+int64_t count = 0;
+trino::QueryResult meta = client.query("SELECT * FROM lineitem",
+    [&count] ( const std::vector<trino::Column> & cols, const trino::Row & row ) {
+        ++count;
+        return count < 1000000;     // stop after one million rows
+    });
+// meta has queryId and columns; meta.rows is empty.
+```
+
+Stopping early does not cancel the query on the server; Trino abandons it
+once the client stops polling.
+
+#### Exceptions
+
+| Exception | Raised when |
+|---|---|
+| `trino::TrinoException` | Base class; thrown directly on libcurl or HTTP failure. |
+| `trino::QueryException` | Trino reported the query failed (syntax error, missing table, permission denied, ...). |
+| `trino::ProtocolException` | A response couldn't be understood (invalid JSON, bad field, row/column mismatch). |
+| `trino::ValueError` | A `Value` couldn't be converted to the requested type. |
+
+#### Raw JSON
+
+`selectAll(table, limit)` and `Select(sql)` are still available. They
+return every response page joined into one JSON array string, and now
+throw `QueryException` when the query fails.
