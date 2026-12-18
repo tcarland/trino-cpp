@@ -1,25 +1,151 @@
 #pragma once
 
+#include <cstdint>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace trino {
 
-/// Thrown on HTTP or network failure.
-/// Trino query-level errors are visible inside the returned JSON.
+// ── Exceptions ────────────────────────────────────────────────────────────────
+
+/** Base class for every error raised by this library. Thrown directly on
+  * transport (libcurl) or HTTP failure.
+ **/
 class TrinoException : public std::runtime_error {
 public:
-    explicit TrinoException(const std::string& msg) : std::runtime_error(msg) {}
+    explicit TrinoException ( const std::string & msg ) : std::runtime_error(msg) {}
 };
 
+
+class QueryException : public TrinoException {
+public:
+    QueryException ( const std::string & message,
+                     const std::string & queryId,
+                     const std::string & errorName,
+                     int                 errorCode,
+                     const std::string & errorType,
+                     int                 line   = -1,
+                     int                 column = -1 );
+
+    const std::string &  message()   const { return message_; }
+    const std::string &  queryId()   const { return queryId_; }
+    const std::string &  errorName() const { return errorName_; }
+    int                  errorCode() const { return errorCode_; }
+    const std::string &  errorType() const { return errorType_; }
+    int                  line()      const { return line_; }     // -1 if not reported
+    int                  column()    const { return column_; }   // -1 if not reported
+
+private:
+    std::string  message_;
+    std::string  queryId_;
+    std::string  errorName_;
+    int          errorCode_;
+    std::string  errorType_;
+    int          line_;
+    int          column_;
+};
+
+
+/** A server response could not be understood: invalid JSON, a missing or
+  * mistyped field, or rows that don't match the column list.
+ **/
+class ProtocolException : public TrinoException {
+public:
+    using TrinoException::TrinoException;
+};
+
+
+/** A Value could not be converted to the requested C++ type. **/
+class ValueError : public TrinoException {
+public:
+    using TrinoException::TrinoException;
+};
+
+
+// ── Results ───────────────────────────────────────────────────────────────────
+
+/** Result column metadata. **/
+struct Column {
+    std::string  name;
+    std::string  type;      // Trino type text, e.g. "bigint", "decimal(12,2)", "array(varchar)"
+};
+
+
+/** A single result cell.
+  *
+  * The value keeps the JSON kind sent by the server plus its exact text, so
+  * no precision is lost (BIGINT and DECIMAL included). Use the typed
+  * accessors to convert.
+  *
+  * text() by kind:
+  *   Null           empty string
+  *   Boolean        "true" / "false"
+  *   Number         the numeric literal exactly as sent by the server
+  *   String         the unescaped string contents (VARCHAR, DECIMAL, DATE,
+  *                  TIMESTAMP, VARBINARY as base64, ...)
+  *   Array, Object  single-line JSON text (ARRAY, ROW, MAP)
+ **/
+class Value {
+public:
+    enum class Kind { Null, Boolean, Number, String, Array, Object };
+
+    Value() = default;
+    Value ( Kind kind, std::string text );
+
+    Kind                 kind()   const { return kind_; }
+    bool                 isNull() const { return kind_ == Kind::Null; }
+    const std::string &  text()   const { return text_; }
+
+    int64_t              asInt64() const;
+    double               asDouble() const;
+    bool                 asBool() const;
+    const std::string &  asString() const;
+
+    static const char *  KindName ( Kind kind );
+
+private:
+    Kind         kind_ = Kind::Null;
+    std::string  text_;
+};
+
+using Row = std::vector<Value>;
+
+
+/** The outcome of a query. **/
+struct QueryResult {
+    std::string                  queryId;
+    std::vector<Column>          columns;
+    std::vector<Row>             rows;         // empty when a RowHandler was used
+    std::optional<std::string>   updateType;   // e.g. "INSERT", "CREATE TABLE"
+    std::optional<int64_t>       updateCount;
+
+    int  columnIndex ( const std::string & name ) const;
+};
+
+
+/** Streaming row callback: called once per row, in order. Return false to
+  * stop reading further rows.
+ **/
+using RowHandler = std::function<bool ( const std::vector<Column> & columns,
+                                        const Row                 & row )>;
+
+
+namespace detail {
+struct Page;
+}
+
+
+// ── Client ────────────────────────────────────────────────────────────────────
 
 /**
   * Lightweight Trino REST client backed by libcurl.
   *
   * Typical usage:
   *   trino::Client client("http://localhost:8080", "tpch", "sf1");
-  *   std::string json = client.selectAll("orders", 100);
+  *   trino::QueryResult result = client.query("SELECT * FROM orders LIMIT 100");
   *
   * The client is not thread-safe; create one instance per thread.
  **/
@@ -27,14 +153,7 @@ class Client {
 public:
     static const std::string Version;
 
-    /**
-     * @param uri      Base URI of the Trino coordinator, e.g. "http://host:8080".
-     *                 A trailing slash is ignored.
-     * @param catalog  Trino catalog name (X-Trino-Catalog header).
-     * @param schema   Trino schema name  (X-Trino-Schema  header).
-     * @param user     Trino user identity (X-Trino-User   header). Defaults to "trino".
-     * @param password Password for basic authentication (optional).
-     */
+
     Client ( std::string uri,
              std::string catalog,
              std::string schema,
@@ -45,34 +164,17 @@ public:
 
     Client ( const Client& )            = delete;
     Client ( Client&& )                 = default;
+    
     Client& operator= ( const Client& ) = delete;
     Client& operator= ( Client&& )      = default;
 
-    /**
-     * Execute  SELECT * FROM <table> [LIMIT <limit>].
-     *
-     * Pages through every nextUri returned by the coordinator and retries
-     * automatically on HTTP 503 back-pressure responses.
-     *
-     * @param table  Fully- or partially-qualified table name.
-     * @param limit  Optional LIMIT clause value.
-     * @return       Raw JSON array where each element is one Trino response page.
-     * @throws TrinoException on transport or HTTP failure.
-     */
+    QueryResult query     ( const std::string & sql );
+    QueryResult query     ( const std::string & sql, const RowHandler & handler );
+
     std::string selectAll ( const std::string& table,
                             std::optional<int> limit = std::nullopt );
 
-    /**
-     * Execute an arbitrary SQL query.
-     *
-     * Pages through every nextUri returned by the coordinator and retries
-     * automatically on HTTP 503 back-pressure responses.
-     *
-     * @param sql    SQL query string to execute.
-     * @return       Raw JSON array where each element is one Trino response page.
-     * @throws TrinoException on transport or HTTP failure.
-     */
-    std::string Select ( const std::string& sql );
+    std::string select    ( const std::string& sql );
 
 private:
     
@@ -82,11 +184,16 @@ private:
     std::string user_;
     std::string password_;
 
-    // POST the SQL to /v1/statement; returns the raw JSON response body.
-    std::string submitQuery ( const std::string & sql ) const;
+    // Called once per response page with the raw body and the parsed page.
+    // Return false to stop paging.
+    using PageHandler = std::function<bool ( const std::string & body,
+                                             detail::Page      & page )>;
 
-    // GET a nextUri, retrying automatically on HTTP 503. Returns JSON body.
-    std::string fetchNext ( const std::string & nextUri ) const;
+    void runQuery ( const std::string & sql, bool withRows,
+                    const PageHandler & onPage ) const;
+
+    std::string submitQuery ( const std::string & sql ) const;
+    std::string fetchNext   ( const std::string & nextUri ) const;
 };
 
 } // namespace trino

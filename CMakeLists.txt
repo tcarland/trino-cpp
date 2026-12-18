@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(trino-cpp
-    VERSION 0.2.0
+    VERSION 0.3.0
     LANGUAGES CXX
 )
 
@@ -30,13 +30,57 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 tcmake_require(LIBCURL)
 
+# tcajson, installed under the tca prefix: <prefix>/include/tcajson, <prefix>/lib.
+# tcmake's TCAJSON workspace feature only searches sibling source trees, so
+# look it up explicitly. System paths are searched after TCMAKE_PREFIX.
+
+set(TCAJSON_MIN_VERSION 2.8.0)   # first release with lossless JsonNumber
+
+if(NOT DEFINED TCMAKE_PREFIX AND DEFINED ENV{TCMAKE_PREFIX})
+    set(TCMAKE_PREFIX "$ENV{TCMAKE_PREFIX}")
+endif()
+if(DEFINED TCMAKE_PREFIX)
+    get_filename_component(TCMAKE_PREFIX "${TCMAKE_PREFIX}" ABSOLUTE)
+endif()
+
+find_path(TCAJSON_INCLUDE_DIR tcajson/JSON.h
+    HINTS ${TCMAKE_PREFIX}/include)
+find_library(TCAJSON_LIBRARY tcajson
+    HINTS ${TCMAKE_PREFIX}/lib)
+
+if(NOT TCAJSON_INCLUDE_DIR OR NOT TCAJSON_LIBRARY)
+    message(FATAL_ERROR
+        "tcajson not found (TCMAKE_PREFIX='${TCMAKE_PREFIX}'). Install tcajson "
+        ">= ${TCAJSON_MIN_VERSION} to the prefix and set TCMAKE_PREFIX.")
+endif()
+
+file(STRINGS "${TCAJSON_INCLUDE_DIR}/tcajson/JSON.h" _tcajson_ver_line
+    REGEX "#define[ \t]+TCAJSON_VERSION")
+string(REGEX REPLACE ".*\"v?([0-9.]+)\".*" "\\1" TCAJSON_VERSION "${_tcajson_ver_line}")
+if(TCAJSON_VERSION VERSION_LESS TCAJSON_MIN_VERSION)
+    message(FATAL_ERROR
+        "tcajson ${TCAJSON_VERSION} found in ${TCAJSON_INCLUDE_DIR}; "
+        "${TCAJSON_MIN_VERSION} or newer is required.")
+endif()
+message(STATUS "tcajson ${TCAJSON_VERSION}: ${TCAJSON_LIBRARY}")
+
+add_library(tcajson::tcajson STATIC IMPORTED)
+set_target_properties(tcajson::tcajson PROPERTIES
+    IMPORTED_LOCATION             "${TCAJSON_LIBRARY}"
+    INTERFACE_INCLUDE_DIRECTORIES "${TCAJSON_INCLUDE_DIR}")
+
 # ── Library: trinoquery ──────────────────────────────────────────────────────
 
 tcmake_add_library(trino-query
     SOURCES         src/trino-query.cpp
+                    src/trino-protocol.cpp
     PUBLIC_INCLUDES include
     TYPE            STATIC
 )
+
+# PRIVATE: tcajson headers stay out of consumers' builds; CMake still links
+# libtcajson.a after libtrino-query.a for anything that links trino-query.
+target_link_libraries(trino-query PRIVATE tcajson::tcajson)
 
 # ── Executable: trinoquery ─────────────────────────────────────────────────
 
@@ -44,3 +88,12 @@ tcmake_add_executable(trinoquery
     SOURCES  src/main.cpp
     LIBS     trino-query
 )
+
+# ── Tests (run with `make test`) ──────────────────────────────────────────────
+
+tcmake_add_executable(trino-protocol-test
+    SOURCES   test/trino-protocol-test.cpp
+    INCLUDES  src
+    LIBS      trino-query
+)
+add_test(NAME trino-protocol-test COMMAND trino-protocol-test)

@@ -1,0 +1,179 @@
+# trino-cpp Roadmap
+
+Planning document for the next round of usability features in the
+`trino-query` library. Each item will get its own design doc before
+implementation.
+
+---
+
+## Current State
+
+`trino::Client` (`include/trino-query.h`, `src/trino-query.cpp`) provides:
+
+| API | Behavior |
+|---|---|
+| `Client::Version` | Static library version string (`"0.3.0"`, hand-synced with `CMakeLists.txt`). |
+| `query(sql)` | Runs a statement and returns a parsed `QueryResult` (columns, rows of `Value`, update type/count). |
+| `query(sql, handler)` | Same, but streams rows to a `RowHandler` instead of holding them in memory. |
+| `selectAll(table, limit)` | Builds `SELECT * FROM <table> [LIMIT n]` and calls `select()`. |
+| `select(sql)` | Returns all raw response pages joined into one JSON array string (renamed from `Select()`). |
+
+All methods throw `QueryException` when Trino reports a query error.
+
+Transport details:
+- A new CURL handle is created for every request.
+- HTTP 503 is retried in `fetchNext()` up to 60 times at 100 ms intervals (about 6 s), then the query fails.
+- No connect or request timeouts are set.
+- Basic auth is used when a password is provided.
+
+Not supported yet: parameter binding, DML/DDL helpers, bulk writes,
+cancellation, and session properties.
+
+---
+
+## Roadmap
+
+Items are listed in suggested implementation order.
+
+```mermaid
+graph TD
+    A[1. Structured results and errors] --> B[2. execute for DML/DDL]
+    A --> C[3. Prepared statements and escaping]
+    B --> D[4. Bulk insert]
+    C --> D
+    E[5. Session, timeouts, cancel]
+```
+
+Item 5 doesn't depend on the others and can be scheduled at any point.
+
+### 1. Structured results and query error detection
+
+**Status: implemented** in 0.3.0 (not yet tagged). See
+[design §10 "As Built"](design-structured-results.md#10-as-built).
+Remaining: an integration run against a real Trino server, and updating
+tcmake's `trinocpp` registration so downstream projects also link
+`tcajson`.
+
+**Goal:** return parsed, typed results instead of raw JSON, and fail loudly
+when a query fails.
+
+- Add a `QueryResult` with `columns` (name, Trino type) and `rows`, with
+  explicit NULL handling.
+- Add a streaming mode: a per-page or per-row callback (or an iterator) so
+  large results don't have to be held in memory.
+- Detect the `error` object in responses and throw a richer exception that
+  includes `errorName`, `errorCode`, `message`, and `queryId`.
+- Keep the raw-JSON `Select()` for callers that want it, or deprecate it.
+  (Kept, renamed to `select()`.)
+
+**Why first:** Trino reports query failures (syntax errors, missing tables,
+permission errors) with HTTP 200 and an `error` object in the body. Today
+`Select()` returns those responses as if the query succeeded. Every later
+item also depends on parsing responses.
+
+**Design doc:** [`design-structured-results.md`](design-structured-results.md)
+
+**JSON library:** use our own `tcajson` (`../tcajson`; memory file
+`~/.agents/memory/tcajson.md`). It replaced the hand-rolled
+`extractStringField()` helper. Decided:
+- **Integer precision:** fixed upstream in `tcajson` 2.8.0. `JsonNumber`
+  keeps the exact number text, so `BIGINT` values above 2^53 round-trip
+  exactly. `CMakeLists.txt` requires tcajson >= 2.8.0.
+- **Build integration:** find `tcajson` under `$TCMAKE_PREFIX` (headers in
+  `include/tcajson/`, library in `lib/`). The tca projects use the
+  `TCMAKE_` variable names throughout. tcmake's built-in
+  `tcmake_require(TCAJSON)` only searches sibling folders and
+  `/usr/include/tcajson`, so `CMakeLists.txt` does its own lookup.
+- **Container image:** `ghcr.io/tcarland/tcalibcore:v26.12.18` (based on
+  `tcanetpp`, includes `tcajson` 2.8.0 under `/usr`). The `Containerfile`
+  sets `TCMAKE_PREFIX=/usr`, and CI runs `make && make test`.
+- **Type handling:** `DECIMAL`, `DATE`, `TIMESTAMP` and similar types arrive
+  as JSON strings, so `QueryResult` carries the Trino type name for each
+  column.
+- **Header standard:** `tcajson` public headers are C++11-compatible, so they
+  work under our C++17 build.
+
+### 2. `execute()` for DML and DDL
+
+**Goal:** a method for `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `CREATE`, and
+`DROP` that returns `updateType` and `updateCount` from the final response
+instead of a result set. Bulk insert (item 4) builds on this. `QueryResult`
+already captures `updateType` and `updateCount` (item 1).
+
+**Status: design in review.**
+
+**Design doc:** [`design-execute.md`](design-execute.md). It also covers
+capturing response headers so that `USE` takes effect, and failing loudly
+on session statements (`SET SESSION`, `PREPARE`, ...) that items 3 and 5
+will implement.
+
+### 3. Prepared statements and parameter binding
+
+**Goal:** safe, reusable parameterized queries.
+
+- Support `PREPARE name FROM ...` and `EXECUTE name USING ...`.
+- Track prepared statements client-side and send them on each request via
+  the `X-Trino-Prepared-Statement` header. Trino's REST protocol is
+  stateless, and the server returns `X-Trino-Added-Prepare` /
+  `X-Trino-Deallocated-Prepare` response headers that the client must apply.
+- Add a value-to-SQL-literal helper that escapes strings, dates/timestamps,
+  decimals, booleans and NULL.
+- Quote identifiers safely.
+
+**Why:** this removes SQL-injection risk. `selectAll()` currently
+concatenates the table name straight into the SQL. The escaping helper is
+also needed for bulk insert.
+
+### 4. Bulk insert
+
+**Goal:** something like
+`insertBatch(table, columns, rows, batchSize = 1000)`.
+
+- Split rows into multi-row
+  `INSERT INTO t (cols) VALUES (...), (...)` statements, using item 3's
+  escaping.
+- Return the total `updateCount`, and report which batch failed.
+- Optional: a `std::function` row source for streaming input, plus
+  `insertSelect()` / CTAS (`CREATE TABLE ... AS SELECT`) helpers.
+
+**Caveat:** `INSERT ... VALUES` through the coordinator is slow for very
+large loads. Document batch size as the tuning knob, and recommend the usual
+approach for millions of rows: write files to object storage, then run
+`INSERT ... SELECT` or CTAS from an external table.
+
+### 5. Session control, timeouts, and cancellation
+
+- **Cancellation:** `cancel()` sends an HTTP DELETE to the current
+  `nextUri`. Add a destructor or RAII guard so abandoned queries stop
+  running on the cluster.
+- **Timeouts and retry policy:** configurable connect/request timeouts and
+  503 retry settings, replacing the hard-coded 60 × 100 ms.
+- **Session settings:** session properties (`X-Trino-Session`), client tags
+  and source (`X-Trino-Client-Tags`, `X-Trino-Source`), and switching
+  catalog/schema at runtime.
+- **Connection reuse:** keep one CURL handle per `Client` instead of
+  creating one per request.
+- **Transactions (optional, lower priority):** via
+  `X-Trino-Transaction-Id`. Support depends on the connector.
+
+---
+
+## Other Issues Found
+
+These are outside the roadmap but worth fixing along the way:
+
+- ~~**`make install` can delete another library's headers.**~~ Fixed: the
+  `install` target now uses only `TCMAKE_PREFIX` and installs our headers
+  to `$(TCMAKE_PREFIX)/include/trinoquery/`.
+- **`make install` with the default prefix:** when `TCMAKE_PREFIX` is
+  unset, the `Makefile` defaults it to `.`, so `make install` copies
+  `include/` into `./include/trinoquery/` (a nested copy of itself). The
+  `make help` text also still mentions `PREFIX` and `/usr/local`.
+- ~~**README is out of date.**~~ Updated with item 1.
+- ~~**Unimplemented `-q` option.**~~ `src/main.cpp` implements `-q/--query`.
+- **`getopt_long` result stored in `char`:** `main.cpp` stores the result
+  in `char optChar` and compares it with `EOF`. That comparison fails on
+  platforms where `char` is unsigned. It should be an `int`.
+- **Hand-synced version:** `Client::Version` is hard-coded and must be kept
+  in sync with `project(... VERSION ...)` in `CMakeLists.txt`. Consider
+  generating it from CMake.

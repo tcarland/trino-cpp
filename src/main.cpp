@@ -6,11 +6,13 @@ extern "C" {
 #include <unistd.h>
 }
 
+#include <algorithm>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <curl/curl.h>
 
@@ -19,13 +21,14 @@ static void
 usage ( const char * prog )
 {
     std::cerr
-        << "Usage: " << prog << " [-u:U:P:q:] <catalog> <schema> <table> [limit]\n"
-        << "       " << prog << " [-u:U:P:] -q <query> <catalog> <schema>\n"
+        << "Usage: " << prog << " [-u:U:P:j] <catalog> <schema> <table> [limit]\n"
+        << "       " << prog << " [-u:U:P:j] -q <query> <catalog> <schema>\n"
         << "  -h | --help           :  Show usage info and exit. \n"
         << "  -u | --uri    <uri>   :  Trino coordinator base URI  (e.g. http://localhost:8080)\n"
         << "  -U | --user   <name>  :  Username for basic authentication. Default: trino\n"
         << "  -P | --pwfile <file>  :  Path to file containing the password. Default: .trino_password\n"
         << "  -q | --query  <stmt>  :  Execute custom SQL query instead of SELECT * FROM <table>\n"
+        << "  -j | --json           :  Print the raw Trino response pages instead of a table\n"
         << "   catalog              :  Trino catalog name\n"
         << "   schema               :  Trino schema / database name\n"
         << "   table                :  Table to query (SELECT * FROM <table>)\n"
@@ -33,6 +36,67 @@ usage ( const char * prog )
 }
 
 static int maxstrlen = 1024;
+
+
+static std::string
+cellText ( const trino::Value & v )
+{
+    return v.isNull() ? std::string("NULL") : v.text();
+}
+
+
+/** Print a result as a bordered text table followed by a row count. **/
+static void
+printTable ( const trino::QueryResult & res )
+{
+    if ( res.columns.empty() )
+    {
+        // Statements without a result set (e.g. CREATE TABLE, SET SESSION).
+        std::cout << res.updateType.value_or("OK");
+        if ( res.updateCount )
+            std::cout << ": " << *res.updateCount << " row(s)";
+        std::cout << '\n';
+        return;
+    }
+
+    std::vector<size_t> widths;
+    for ( const auto & col : res.columns )
+        widths.push_back(col.name.size());
+
+    for ( const auto & row : res.rows )
+        for ( size_t i = 0; i < row.size() && i < widths.size(); ++i )
+            widths[i] = std::max(widths[i], cellText(row[i]).size());
+
+    std::string border = "+";
+    for ( size_t w : widths )
+        border += std::string(w + 2, '-') + "+";
+
+    auto printLine = [&widths] ( const std::vector<std::string> & cells ) {
+        std::cout << '|';
+        for ( size_t i = 0; i < cells.size(); ++i )
+            std::cout << ' ' << cells[i] << std::string(widths[i] - cells[i].size(), ' ') << " |";
+        std::cout << '\n';
+    };
+
+    std::vector<std::string> cells;
+
+    std::cout << border << '\n';
+    for ( const auto & col : res.columns )
+        cells.push_back(col.name);
+    printLine(cells);
+    std::cout << border << '\n';
+
+    for ( const auto & row : res.rows )
+    {
+        cells.clear();
+        for ( const auto & v : row )
+            cells.push_back(cellText(v));
+        printLine(cells);
+    }
+
+    std::cout << border << '\n'
+              << res.rows.size() << " row(s)\n";
+}
 
 
 int 
@@ -43,6 +107,7 @@ main ( int argc, char * argv[] )
     char  *userstr  = nullptr;
     char  *pwfile   = nullptr;
     char  *querystr = nullptr;
+    bool   rawJson  = false;
     
     std::string uri;
     std::string user = "trino";
@@ -55,10 +120,11 @@ main ( int argc, char * argv[] )
                                       {"user",   required_argument, 0, 'U'},
                                       {"pwfile", required_argument, 0, 'P'},
                                       {"query",  required_argument, 0, 'q'},
+                                      {"json",   no_argument, 0, 'j'},
                                       {0,0,0,0}
                                     };
 
-    while ( (optChar = ::getopt_long(argc, argv, "hu:U:P:q:", l_opts, &optindx)) != EOF ) {
+    while ( (optChar = ::getopt_long(argc, argv, "hu:U:P:q:j", l_opts, &optindx)) != EOF ) {
         switch ( optChar ) {
             case 'u':
                 uristr  = ::strdup(optarg);
@@ -71,6 +137,9 @@ main ( int argc, char * argv[] )
                 break;
             case 'q':
                 querystr = ::strdup(optarg);
+                break;
+            case 'j':
+                rawJson = true;
                 break;
             default:
                 break;
@@ -154,11 +223,25 @@ main ( int argc, char * argv[] )
     int exitCode = EXIT_SUCCESS;
     try {
         trino::Client client(uri, catalog, schema, user, password);
-        if ( customQuery.has_value() ) {
-            std::cout << client.Select(*customQuery) << '\n';
+        if ( rawJson ) {
+            if ( customQuery.has_value() )
+                std::cout << client.select(*customQuery) << '\n';
+            else
+                std::cout << client.selectAll(table, limit) << '\n';
         } else {
-            std::cout << client.selectAll(table, limit) << '\n';
+            std::string sql;
+            if ( customQuery.has_value() ) {
+                sql = *customQuery;
+            } else {
+                sql = "SELECT * FROM " + table;
+                if ( limit.has_value() )
+                    sql += " LIMIT " + std::to_string(*limit);
+            }
+            printTable(client.query(sql));
         }
+    } catch ( const trino::QueryException & ex ) {
+        std::cerr << "Query failed: " << ex.what() << '\n';
+        exitCode = EXIT_FAILURE;
     } catch ( const trino::TrinoException & ex ) {
         std::cerr << "Trino error: " << ex.what() << '\n';
         exitCode = EXIT_FAILURE;

@@ -10,3 +10,4 @@ lib
 include/trinoquery
 
 .trino_password
+compile_flags.txt

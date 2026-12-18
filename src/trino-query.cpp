@@ -1,10 +1,13 @@
 #include "trino-query.h"
+#include "trino-protocol.h"
 
 #include <curl/curl.h>
 
-#include <cctype>
+#include <charconv>
 #include <chrono>
+#include <limits>
 #include <thread>
+#include <utility>
 
 namespace trino {
 
@@ -51,73 +54,212 @@ struct CurlHeaders {
 };
 
 
-/**
-  * Locate a JSON string-valued field by key inside a raw JSON body.
-  *
-  * Searches for  "key": "value"  and returns the unescaped value string.
-  * Returns an empty string when the key is absent or its value is not a
-  * JSON string (e.g. null).  This is intentionally narrow — it is only
-  * used to extract well-known fields like "nextUri" from Trino responses
-  * whose structure we already understand.
- **/
+/** Builds QueryException::what(): "<errorName>: <message> (query <id>, line L:C)" **/
 std::string
-extractStringField ( const std::string & body, const std::string & key ) 
+formatQueryError ( const std::string & message,   const std::string & queryId,
+                   const std::string & errorName, int line, int column )
 {
-    const std::string needle = "\"" + key + "\"";
-    const auto kpos = body.find(needle);
-    if ( kpos == std::string::npos )
-        return {};
+    std::string s = errorName.empty() ? "Query failed" : errorName;
 
-    auto pos = kpos + needle.size();
+    s += ": " + message;
 
-    // Skip whitespace, then expect ':'
-    while ( pos < body.size() && std::isspace(static_cast<unsigned char>(body[pos])) ) 
-        ++pos;
-    if ( pos >= body.size() || body[pos] != ':' ) 
-        return {};
-    ++pos;
-
-    // Skip whitespace, then expect opening '"'
-    while ( pos < body.size() && std::isspace(static_cast<unsigned char>(body[pos])) )
-        ++pos;
-    if ( pos >= body.size() || body[pos] != '"' )
-        return {};
-    ++pos;
-
-    // Read until the closing '"', honouring backslash escapes.
-    std::string value;
-    while ( pos < body.size() )
+    std::string detail;
+    if ( ! queryId.empty() )
+        detail = "query " + queryId;
+    if ( line >= 0 )
     {
-        const char c = body[pos++];
-        if ( c == '"' )
-            break;
-        if ( c == '\\' && pos < body.size() ) {
-            const char esc = body[pos++];
-            switch ( esc ) {
-                case '"':  value += '"';  break;
-                case '\\': value += '\\'; break;
-                case '/':  value += '/';  break;
-                case 'n':  value += '\n'; break;
-                case 'r':  value += '\r'; break;
-                case 't':  value += '\t'; break;
-                default:   value += esc;  break;
-            }
-        } else {
-            value += c;
-        }
+        if ( ! detail.empty() )
+            detail += ", ";
+        detail += "line " + std::to_string(line);
+        if ( column >= 0 )
+            detail += ":" + std::to_string(column);
     }
-    return value;
+    if ( ! detail.empty() )
+        s += " (" + detail + ")";
+
+    return s;
 }
 
 } // anonymous namespace
 
 
+// ── QueryException ─────────────────────────────────────────────────────────────
+
+/** The coordinator accepted the request but the query failed, as reported by
+  * an "error" object in a response page (syntax error, missing table,
+  * permission denied, ...).
+ **/
+QueryException::QueryException ( const std::string & message,
+                                 const std::string & queryId,
+                                 const std::string & errorName,
+                                 int                 errorCode,
+                                 const std::string & errorType,
+                                 int                 line,
+                                 int                 column )
+  : TrinoException(formatQueryError(message, queryId, errorName, line, column)),
+    message_(message),
+    queryId_(queryId),
+    errorName_(errorName),
+    errorCode_(errorCode),
+    errorType_(errorType),
+    line_(line),
+    column_(column)
+{}
+
+
+// ── Value ──────────────────────────────────────────────────────────────────────
+
+Value::Value ( Kind kind, std::string text )
+  : kind_(kind),
+    text_(kind == Kind::Null ? std::string() : std::move(text))
+{}
+
+
+const char*
+Value::KindName ( Kind kind )
+{
+    switch ( kind )
+    {
+        case Kind::Null:    return "null";
+        case Kind::Boolean: return "boolean";
+        case Kind::Number:  return "number";
+        case Kind::String:  return "string";
+        case Kind::Array:   return "array";
+        case Kind::Object:  return "object";
+    }
+    return "unknown";
+}
+
+
+namespace {
+
+[[noreturn]] void
+throwConversion ( const Value & v, const char * target, const char * reason = nullptr )
+{
+    std::string msg = std::string("cannot convert ") + Value::KindName(v.kind()) + " value";
+
+    if ( ! v.isNull() )
+        msg += " '" + (v.text().size() > 64 ? v.text().substr(0, 64) + "..." : v.text()) + "'";
+
+    msg += std::string(" to ") + target;
+    if ( reason != nullptr )
+        msg += std::string(": ") + reason;
+
+    throw ValueError(msg);
+}
+
+} // anonymous namespace
+
+
+/** Exact integer from a Number written as an integer literal.
+  * @throws ValueError for NULL, other kinds, fractional or exponent
+  *         forms, and values outside the int64 range.
+ **/
+int64_t
+Value::asInt64() const
+{
+    if ( kind_ != Kind::Number )
+        throwConversion(*this, "int64");
+
+    int64_t     out   = 0;
+    const char * first = text_.data();
+    const char * last  = text_.data() + text_.size();
+
+    const auto res = std::from_chars(first, last, out);
+
+    if ( res.ec == std::errc::result_out_of_range )
+        throwConversion(*this, "int64", "out of range");
+    if ( res.ec != std::errc() || res.ptr != last )
+        throwConversion(*this, "int64", "not an integer");
+
+    return out;
+}
+
+
+/** Nearest double from a Number, or from the strings "NaN", "Infinity"
+  * and "-Infinity" that Trino uses for non-finite REAL/DOUBLE values.
+  * @throws ValueError for NULL, other kinds and out-of-range values.
+ **/
+double
+Value::asDouble() const
+{
+    if ( kind_ == Kind::String )
+    {
+        if ( text_ == "NaN" )
+            return std::numeric_limits<double>::quiet_NaN();
+        if ( text_ == "Infinity" )
+            return std::numeric_limits<double>::infinity();
+        if ( text_ == "-Infinity" )
+            return -std::numeric_limits<double>::infinity();
+        throwConversion(*this, "double");
+    }
+    if ( kind_ != Kind::Number )
+        throwConversion(*this, "double");
+
+    double       out   = 0.0;
+    const char * first = text_.data();
+    const char * last  = text_.data() + text_.size();
+
+    // from_chars is locale-independent. On out-of-range input (overflow or
+    // underflow) it leaves `out` untouched, so both are reported as errors.
+    const auto res = std::from_chars(first, last, out);
+
+    if ( res.ec == std::errc::result_out_of_range )
+        throwConversion(*this, "double", "out of range");
+    if ( res.ec != std::errc() || res.ptr != last )
+        throwConversion(*this, "double", "not a number");
+
+    return out;
+}
+
+
+/** @throws ValueError unless the value is a Boolean. **/
+bool
+Value::asBool() const
+{
+    if ( kind_ != Kind::Boolean )
+        throwConversion(*this, "bool");
+    return text_ == "true";
+}
+
+
+/** @throws ValueError unless the value is a String. **/
+const std::string&
+Value::asString() const
+{
+    if ( kind_ != Kind::String )
+        throwConversion(*this, "string");
+    return text_;
+}
+
+
+// ── QueryResult ────────────────────────────────────────────────────────────────
+
+/** Index of the named column (exact match), or -1 if not found. **/
+int
+QueryResult::columnIndex ( const std::string & name ) const
+{
+    for ( size_t i = 0; i < columns.size(); ++i )
+    {
+        if ( columns[i].name == name )
+            return static_cast<int>(i);
+    }
+    return -1;
+}
+
 
 // ── Client ────────────────────────────────────────────────────────────────────
 
-const std::string Client::Version = "0.2.0";
+const std::string Client::Version = "0.3.0";
 
-
+/**
+  * @param uri      Base URI of the Trino coordinator, e.g. "http://host:8080".
+  *                 A trailing slash is ignored.
+  * @param catalog  Trino catalog name (X-Trino-Catalog header).
+  * @param schema   Trino schema name  (X-Trino-Schema  header).
+  * @param user     Trino user identity (X-Trino-User   header). Defaults to "trino".
+  * @param password Password for basic authentication (optional).
+ **/
 Client::Client ( std::string uri,    std::string catalog,
                  std::string schema, std::string user, 
                  std::string password )
@@ -136,6 +278,7 @@ Client::~Client() = default;
 
 // ── Private transport helpers ─────────────────────────────────────────────────
 
+/** POST the SQL to /v1/statement; returns the raw JSON response body. */
 std::string
 Client::submitQuery ( const std::string & sql ) const
 {
@@ -182,6 +325,7 @@ Client::submitQuery ( const std::string & sql ) const
 }
  
 
+/** GET a nextUri, retrying automatically on HTTP 503. Returns JSON body. */
 std::string
 Client::fetchNext ( const std::string & nextUri ) const
 {
@@ -235,8 +379,94 @@ Client::fetchNext ( const std::string & nextUri ) const
 }
 
 
+/** Submit the SQL and follow nextUri until the last page or until the
+  * handler returns false. Throws QueryException on a Trino query error.
+ **/
+void
+Client::runQuery ( const std::string & sql, bool withRows,
+                   const PageHandler & onPage ) const
+{
+    std::string body = submitQuery(sql);
+
+    while ( true )
+    {
+        // Throws QueryException if the page reports a failed query.
+        detail::Page page = detail::parsePage(body, withRows);
+
+        if ( ! onPage(body, page) )
+            return;
+
+        // An absent or null nextUri means the coordinator has no more pages.
+        if ( page.nextUri.empty() )
+            return;
+
+        body = fetchNext(page.nextUri);
+    }
+}
+
+
 // ── Public API ────────────────────────────────────────────────────────────────
 
+/**
+  * Execute a SQL statement and collect the full result in memory.
+  *
+  * Pages through every nextUri returned by the coordinator and retries
+  * automatically on HTTP 503 back-pressure responses.
+  *
+  * @param sql    SQL statement to execute.
+  * @return       Columns, rows, and update type/count when present.
+  * @throws QueryException    if Trino reports that the query failed.
+  * @throws ProtocolException if a response can't be understood.
+  * @throws TrinoException    on transport or HTTP failure.
+ **/
+QueryResult
+Client::query ( const std::string & sql )
+{
+    QueryResult result;
+
+    runQuery(sql, true, [&result] ( const std::string &, detail::Page & page ) {
+        return detail::applyPage(result, page, nullptr);
+    });
+
+    return result;
+}
+
+
+/**
+  * Execute a SQL statement and stream rows to a callback instead of
+  * holding them in memory.
+  *
+  * If the handler returns false, no further pages are fetched. The
+  * query is not cancelled on the server; Trino abandons it once the
+  * client stops polling.
+  *
+  * @return  Query metadata (queryId, columns, update type/count) with
+  *          `rows` left empty.
+  * @throws  Same as query(sql), plus anything thrown by the handler.
+ **/
+QueryResult
+Client::query ( const std::string & sql, const RowHandler & handler )
+{
+    QueryResult result;
+
+    runQuery(sql, true, [&result, &handler] ( const std::string &, detail::Page & page ) {
+        return detail::applyPage(result, page, &handler);
+    });
+
+    return result;
+}
+
+
+/**
+  * Execute  SELECT * FROM <table> [LIMIT <limit>].
+  *
+  * @param table  Fully- or partially-qualified table name.
+  * @param limit  Optional LIMIT clause value.
+  * @return       Raw JSON array where each element is one Trino response page.
+  * @throws QueryException    if Trino reports that the query failed.
+  * @throws ProtocolException if a response can't be understood.
+  * @throws TrinoException    on transport or HTTP failure.
+ **/
 std::string
 Client::selectAll ( const std::string & table, std::optional<int> limit )
 {
@@ -245,33 +475,35 @@ Client::selectAll ( const std::string & table, std::optional<int> limit )
     if ( limit.has_value() )
         sql += " LIMIT " + std::to_string(*limit);
 
-    return Select(sql);
+    return select(sql);
 }
 
+
+/**
+     * Execute an arbitrary SQL query and return the raw response pages.
+     *
+     * @param sql    SQL query string to execute.
+     * @return       Raw JSON array where each element is one Trino response page.
+     * @throws QueryException    if Trino reports that the query failed.
+     * @throws ProtocolException if a response can't be understood.
+     * @throws TrinoException    on transport or HTTP failure.
+     */
 std::string
-Client::Select ( const std::string & sql )
+Client::select ( const std::string & sql )
 {
     // Collect every raw response page into a JSON array so the caller receives
-    // a single, valid JSON document containing the full result set.
-    std::string output = "[";
-    bool firstPage = true;
+    // a single, valid JSON document containing the full result set. Pages are
+    // still parsed (without converting rows) to detect query errors.
+    std::string output    = "[";
+    bool        firstPage = true;
 
-    std::string body = submitQuery(sql);
-
-    while ( true ) {
+    runQuery(sql, false, [&output, &firstPage] ( const std::string & body, detail::Page & ) {
         if ( ! firstPage )
             output += ',';
-        output += body;
+        output   += body;
         firstPage = false;
-
-        // extractStringField returns "" when "nextUri" is absent or null —
-        // either means the coordinator has no more pages.
-        const std::string nextUri = extractStringField(body, "nextUri");
-        if ( nextUri.empty() )
-            break;
-
-        body = fetchNext(nextUri);
-    }
+        return true;
+    });
 
     output += ']';
     return output;
