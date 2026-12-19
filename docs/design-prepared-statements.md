@@ -6,8 +6,8 @@ Roadmap item 3 ([`roadmap.md`](../roadmap.md)). Builds on item 2
 
 | | |
 |---|---|
-| Status | Accepted (decisions in §10) |
-| Target version | 0.5.0 |
+| Status | Implemented and verified against Trino 484 (rollout steps 1-7 done; decisions in §10) |
+| Target version | 0.5.0 (branch `tca050`; `CMakeLists.txt` and `Client::Version` bumped) |
 | Requires | Item 2 (`runQuery()` header handling, `execute()`) |
 | Verified against | Trino 484 (probe results in §3) |
 
@@ -58,7 +58,7 @@ Roadmap item 3 ([`roadmap.md`](../roadmap.md)). Builds on item 2
   `Param::typed()` covers simple cases, e.g. a `JSON` or `UUID` value.
 - `std::chrono` conversions for dates and timestamps (§10, question 6).
 - Transactions, roles, `SET PATH` (item 5). Those headers stay
-  unsupported.
+  unsupported. So does the `PARAMETRIC_DATETIME` client capability (§3).
 
 ## 3. Trino Behavior (probed on Trino 484)
 
@@ -155,6 +155,15 @@ still returns `X-Trino-Set-Session`, which the client applies.
 | `REAL '0.1'`, `REAL '3.4028235e+38'`, `REAL 'NaN'`, `REAL '-Infinity'` | `real` |
 | `TIME '01:02:03.5'` | `time(1)` |
 | `UUID '...'`, `IPADDRESS '10.0.0.1'` | `uuid`, `ipaddress` |
+
+**Datetime precision (step 6).** The client doesn't send
+`X-Trino-Client-Capabilities: PARAMETRIC_DATETIME`, so Trino rounds `time`
+and `timestamp` *results* to milliseconds and reports the type without a
+precision (`timestamp with time zone`). This applies to plain literals and
+explicit `CAST(... AS timestamp(6) with time zone)` alike, so it isn't a
+binding issue: `Param::timestamp("... 03:04:05.123456 UTC")` reads back as
+`03:04:05.123 UTC`. Sending the capability changes result decoding for all
+queries and is left for a later item.
 
 ## 4. Approach
 
@@ -494,14 +503,15 @@ object name"), so those are a connector limit, not a quoting issue.
 test):
 - `query(sql, params)` with one value of each §5.1 kind, read back and
   compared: `INT64_MIN`, NaN, `it's`, NUL, emoji, `DECIMAL(38, 9)`,
-  `TIMESTAMP WITH TIME ZONE`, `X'00FF'`.
+  `TIMESTAMP WITH TIME ZONE` (millisecond value; see §3, datetime
+  precision), `X'00FF'`.
 - Injection attempt: `name = ?` with `x' OR '1'='1` returns no rows.
 - `execute()` `INSERT` / `UPDATE` / `DELETE` with params: counts.
 - Error mapping: the §3 statements (doubled quotes, line 3, non-ASCII,
   emoji, missing table), through `params`, report the same `line()` /
   `column()` as without. A bad parameter literal
   (`Param::date("2026-13-45")`) reports -1 / -1.
-- Wrong parameter count: `INVALID_PARAMETER_USAGE`, column -1 or 1.
+- Wrong parameter count: `INVALID_PARAMETER_USAGE`, reported at 1:1.
 - `PREPARE` / `EXECUTE ... USING` / `DESCRIBE INPUT` / `DEALLOCATE PREPARE`;
   `EXECUTE` after deallocate fails with `NOT_FOUND`.
 - **Verified:** mixed-case names (`PREPARE MyStmt`, then `EXECUTE mystmt`)
@@ -518,17 +528,23 @@ under ASan/UBSan.
 
 ## 8. Rollout
 
-1. `Param`, `sqlLiteral()`, `quoteIdentifier()` and their unit tests.
-2. `detail::wrapExecuteImmediate()`, `detail::mapImmediateLocation()` and
-   unit tests.
-3. `query` / `execute` `params` overloads, `runQuery()` error remapping,
-   overload compile check.
-4. Prepared-statement headers: `SessionUpdate`, `applyHeader()`,
-   `submitQuery()`, `preparedStatements()`, unit tests.
-5. `selectAll()` per §10, question 2.
-6. Integration tests (§7) against Trino 484, including the **verify** rows.
-7. README (parameters, escaping helpers, prepared statements, header-size
-   and Trino 418 notes), roadmap, version.
+1. ~~`Param`, `sqlLiteral()`, `quoteIdentifier()` and their unit tests.~~
+   Done.
+2. ~~`detail::wrapExecuteImmediate()`, `detail::mapImmediateLocation()` and
+   unit tests.~~ Done, plus `detail::remapImmediateError()`.
+3. ~~`query` / `execute` `params` overloads, `runQuery()` error remapping,
+   overload compile check.~~ Done.
+4. ~~Prepared-statement headers: `SessionUpdate`, `applyHeader()`,
+   `submitQuery()`, `preparedStatements()`, unit tests.~~ Done.
+5. ~~`selectAll()` per §10, question 2.~~ Done.
+6. ~~Integration tests (§7) against Trino 484, including the **verify**
+   rows.~~ Done: 172/172 checks (387/387 unit), also clean under
+   ASan/UBSan. Bound and plain statements report identical error name,
+   position and message for all seven §3 statements. Finding: datetime
+   results are rounded to milliseconds without the `PARAMETRIC_DATETIME`
+   capability (§3); recorded for item 5, no change here.
+7. ~~README (parameters, escaping helpers, prepared statements, header-size
+   and Trino 418 notes), roadmap, version.~~ Done.
 
 ## 9. Alternatives Not Taken
 
