@@ -11,7 +11,7 @@
  *    TRINO_CATALOG        writable catalog for scratch tables. Default: iceberg
  *    TRINO_SCHEMA         writable schema. Default: default
  *
- *  Scratch tables are named trinocpp_it_<pid>_* and dropped on exit.
+ *  Scratch tables are named trinocpp_it_<time>_<pid>_* and dropped on exit.
  */
 #include "trino-query.h"
 
@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <ctime>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -417,6 +418,7 @@ main ( )
     }
 
     const std::string t = catalog + "." + schema + ".trinocpp_it_"
+                        + std::to_string(::time(nullptr)) + "_"
                         + std::to_string(::getpid());
 
     std::cout << "trino-query " << Client::Version << " against " << uri

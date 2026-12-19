@@ -400,6 +400,15 @@ testExecutePages()
     CHECK(r.updateType && *r.updateType == "CREATE TABLE");
     CHECK(! r.updateCount.has_value());
 
+    // DDL as Trino 484 sends it: an empty column list and no data.
+    r = collectMeta({
+        R"J({ "id": "qd", "nextUri": "http://h/1" })J",
+        R"J({ "id": "qd", "updateType": "DROP TABLE", "columns": [] })J" });
+    CHECK(r.updateType && *r.updateType == "DROP TABLE");
+    CHECK(! r.updateCount.has_value());
+    CHECK(r.columns.empty());
+    CHECK(r.rows.empty());
+
     // A SELECT run through execute(): rows drained, no update type.
     r = collectMeta({
         R"J({ "id": "qs", "nextUri": "http://h/1",

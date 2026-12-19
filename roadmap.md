@@ -57,9 +57,9 @@ Item 5 doesn't depend on the others and can be scheduled at any point.
 
 **Status: implemented** in 0.3.0 (tagged `v0.3.0`). See
 [design §10 "As Built"](docs/design-structured-results.md#10-as-built).
-Remaining: an integration run against a real Trino server, and updating
-tcmake's `trinocpp` registration so downstream projects also link
-`tcajson`.
+Remaining: updating tcmake's `trinocpp` registration so downstream
+projects also link `tcajson`. The real-server run was completed with
+item 2 (Trino 484).
 
 **Goal:** return parsed, typed results instead of raw JSON, and fail loudly
 when a query fails.
@@ -107,10 +107,11 @@ item also depends on parsing responses.
 instead of a result set. Bulk insert (item 4) builds on this. `QueryResult`
 already captures `updateType` and `updateCount` (item 1).
 
-**Status: implemented** for 0.4.0 (branch `tca040`, not yet tagged).
-Remaining before release: the integration checklist against a real Trino
-server ([design §7](docs/design-execute.md#7-testing), rollout step 6),
-which also covers item 1's outstanding real-server run.
+**Status: implemented and verified** for 0.4.0 (branch `tca040`, not yet
+tagged). The integration checklist
+([design §7](docs/design-execute.md#7-testing)) passed against Trino 484
+using the opt-in `test/trino-integration-test.cpp`, which also covered
+item 1's real-server run. Findings are in design §8 step 6.
 
 **Design doc:** [`design-execute.md`](docs/design-execute.md). It also covers
 capturing response headers so that `USE` and `SET SESSION` / `RESET

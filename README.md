@@ -43,6 +43,18 @@ cmake --build build --parallel
 (cd build && ctest --output-on-failure)
 ```
 
+The integration test (`trino-integration-test`) runs against a live
+coordinator and is skipped unless `TRINO_URI` is set. It creates and drops
+scratch tables named `trinocpp_it_*` in `TRINO_CATALOG`.`TRINO_SCHEMA`
+(default `iceberg.default`), which must be writable:
+
+```bash
+export TRINO_URI=https://trino.example.com:443
+export TRINO_USER=myuser
+export TRINO_PASSWORD_FILE=.trino_password      # optional; first line is used
+make test        # or: build/bin/trino-integration-test for the detailed log
+```
+
 The library is written to `build/lib/libtrino-query`.
 The binary is written to  `build/bin/trinoquery`.
 
@@ -170,7 +182,7 @@ finishes successfully:
 |---|---|---|
 | `X-Trino-Set-Catalog`, `X-Trino-Set-Schema` | `USE` | Updates `catalog()` / `schema()` |
 | `X-Trino-Set-Session`, `X-Trino-Clear-Session` | `SET SESSION`, `RESET SESSION` | Updates `sessionProperties()` |
-| `X-Trino-Added-Prepare`, `X-Trino-Started-Transaction-Id`, `X-Trino-Set-Role`, ... | `PREPARE`, `START TRANSACTION`, `SET ROLE`, ... | Not supported yet: throws `ProtocolException` |
+| `X-Trino-Added-Prepare`, `X-Trino-Set-Role`, ... | `PREPARE`, `SET ROLE`, ... | Not supported yet: throws `ProtocolException` |
 
 ### Response fields used
 
@@ -201,7 +213,8 @@ trino-cpp/
 │   ├── trino-protocol.cpp     # Internal: tcajson-based parser, session headers, URL coding
 │   └── main.cpp               # trinoquery CLI / table printer
 └── test/
-    └── trino-protocol-test.cpp  # Unit tests on recorded responses (make test)
+    ├── trino-protocol-test.cpp     # Unit tests on recorded responses (make test)
+    └── trino-integration-test.cpp  # Live-server tests (opt-in via TRINO_URI)
 ```
 
 
@@ -318,11 +331,15 @@ client.resetSessionProperty("query_max_run_time");
 ```
 
 Statements that need client state this library doesn't carry yet
-(`PREPARE`, `DEALLOCATE PREPARE`, `START TRANSACTION`, `COMMIT`,
-`ROLLBACK`, `SET ROLE`, `SET PATH`, `SET SESSION AUTHORIZATION`) throw
-`trino::ProtocolException` after they complete, rather than appearing to
-succeed while having no effect. Any `USE` or session change returned
-by the same statement is still applied.
+(`PREPARE`, `DEALLOCATE PREPARE`, `SET ROLE`, `SET PATH`,
+`SET SESSION AUTHORIZATION`) throw `trino::ProtocolException` after they
+complete, rather than appearing to succeed while having no effect. Any
+`USE` or session change returned by the same statement is still applied.
+
+Transactions aren't supported yet either. Because the client doesn't
+announce transaction support, Trino itself rejects `START TRANSACTION`
+with a `trino::QueryException` (`INCOMPATIBLE_CLIENT`) and never opens
+one. Each statement runs in its own auto-commit transaction.
 
 A single trailing `;` (plus surrounding whitespace) is stripped from every
 statement before it is sent, since Trino rejects it.

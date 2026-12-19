@@ -74,7 +74,7 @@ How Trino encodes values in `data`:
 | `VARCHAR`, `CHAR`, `JSON`, `UUID`, `IPADDRESS` | string |
 | `DATE`, `TIME`, `TIMESTAMP`, `INTERVAL` ... | string |
 | `VARBINARY` | string (base64) |
-| `ARRAY`, `ROW` | array (verify `ROW` against the target Trino version) |
+| `ARRAY`, `ROW` | array (`ROW` confirmed as an array on Trino 484) |
 | `MAP` | object |
 | any type, NULL | `null` |
 
@@ -364,9 +364,10 @@ was added with this work and runs via `make test`. Coverage:
     the columns → `ProtocolException`
   - `ValueError` for wrong-kind, NULL and out-of-range conversions
   - early stop from a `RowHandler`
-- **Integration (manual or opt-in):** against a local Trino with the `tpch`
-  catalog: `query("SELECT * FROM tpch.tiny.nation")`, a syntax error, and a
-  missing table.
+- **Integration (opt-in):** `test/trino-integration-test.cpp`, added with
+  item 2 (see design-execute.md §7). It replaces the planned `tpch`
+  checks with generated data, a syntax error, a missing table, and a
+  runtime error.
 - Build warning-free with `-Wall -Wextra`, and run the unit tests under
   ASan/UBSan.
 
@@ -456,4 +457,11 @@ The implementation follows this design. Differences from the draft above:
   - multi-page paging and an HTTP 503 retry;
   - `BIGINT` max printed exactly;
   - a `TABLE_NOT_FOUND` error exited 1 in both table and `--json` mode.
-- **Not yet run against a real Trino server** (§7 integration).
+- **Real-server run (done with item 2, 0.4.0):** the §7 integration
+  checks passed against Trino 484 (`test/trino-integration-test.cpp`):
+  every value type in the §3 table, including `BIGINT` max and
+  `DECIMAL(22, 2)` exactly, `ROW` as a JSON array, and `VARBINARY` as
+  base64; a 200,000-row multi-page result; a streamed early stop; and
+  `SYNTAX_ERROR` / `TABLE_NOT_FOUND` (with line and column) and
+  `DIVISION_BY_ZERO`. Trino writes parameterised types with a space,
+  e.g. `decimal(22, 2)`.

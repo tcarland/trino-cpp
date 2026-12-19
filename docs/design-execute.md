@@ -5,7 +5,7 @@ Roadmap item 2 ([`roadmap.md`](../roadmap.md)). Builds on item 1
 
 | | |
 |---|---|
-| Status | Implemented (rollout steps 1-5 and 7). Step 6, the real-server integration run, is still open |
+| Status | Implemented and verified against Trino 484 (rollout steps 1-7 done) |
 | Target version | 0.4.0 (branch `tca040`; `CMakeLists.txt` and `Client::Version` bumped) |
 | Requires | Item 1 (`runQuery()`, `detail::parsePage()`, `QueryResult::updateType` / `updateCount`) |
 
@@ -18,10 +18,11 @@ schema it returns the wrong shape of result:
 
 1. **The outcome is hidden in a result set.** `INSERT`, `UPDATE`,
    `DELETE`, `MERGE`, and CTAS return a one-row result with a single
-   `rows bigint` column. DDL (`CREATE`, `DROP`, `ALTER`, ...) returns a
-   placeholder result with a single `result boolean` column holding `true`
-   (see §3). Callers have to know this to find the affected-row count, and
-   our CLI prints these placeholders as tables.
+   `rows bigint` column. DDL (`CREATE`, `DROP`, `ALTER`, ...) returns an
+   `updateType` with no columns, or on older servers a placeholder
+   `result boolean` column holding `true` (see §3). Callers have to know
+   this to find the affected-row count, and our CLI printed these results
+   as tables.
 2. **No intent in the API.** There's no single call that means "run this
    statement, wait until it finishes, and tell me what changed". Item 4
    (bulk insert) needs exactly that call.
@@ -59,16 +60,19 @@ schema it returns the wrong shape of result:
 
 ## 3. Trino Behavior
 
-What the coordinator sends for non-query statements. These cases come from
-Trino's `Query.java` result handling. They are marked **verify** in §7 and
-must be confirmed against a real server before release.
+What the coordinator sends for non-query statements. The draft of this
+table came from Trino's `Query.java` result handling. It has since been
+confirmed against Trino 484 with the Iceberg connector
+(`test/trino-integration-test.cpp`, §7); the DDL and session-statement rows
+were corrected as a result.
 
 | Statement | `updateType` | `columns` / `data` | `updateCount` |
 |---|---|---|---|
 | `INSERT`, CTAS | `"INSERT"`, `"CREATE TABLE"` | `rows bigint` / `[[N]]` | `N` |
-| `UPDATE`, `DELETE`, `MERGE` | `"UPDATE"`, `"DELETE"`, `"MERGE"` | `rows bigint` / `[[N]]`, or `[[null]]` | `N`, or absent if the connector can't count |
-| `CREATE` / `DROP` / `ALTER` / `COMMENT` / `GRANT` ... | e.g. `"CREATE TABLE"`, `"DROP TABLE"` | placeholder `result boolean` / `[[true]]` | absent |
-| `USE`, `SET SESSION`, `PREPARE`, `START TRANSACTION` ... | e.g. `"USE"`, `"SET SESSION"` | placeholder, as above | absent, plus state headers (§5.3) |
+| `UPDATE`, `DELETE`, `MERGE` | `"UPDATE"`, `"DELETE"`, `"MERGE"` | `rows bigint` / `[[N]]`, or `[[null]]` | `N` (Iceberg reports it, including 0), or absent if the connector can't count |
+| `CREATE` / `DROP` / `ALTER` / `COMMENT` / `GRANT` ... | e.g. `"CREATE TABLE"`, `"DROP TABLE"`, `"ADD COLUMN"`, `"COMMENT"` | none: `"columns": []`, no `data` | absent |
+| `USE`, `SET SESSION`, `PREPARE` ... | e.g. `"USE"`, `"SET SESSION"`, `"RESET SESSION"` | none, as above | absent, plus state headers (§5.3) |
+| `START TRANSACTION` | n/a | n/a | Rejected by the server (`INCOMPATIBLE_CLIENT`, §5.5) |
 | `SELECT`, `SHOW`, `DESCRIBE`, `EXPLAIN` | absent | real result | absent |
 
 Notes:
@@ -78,6 +82,11 @@ Notes:
   the last value it saw.
 - `updateCount` is optional. Some connectors report no count for row-level
   `DELETE` / `UPDATE`, and DDL never has one.
+- `ALTER TABLE` reports the specific operation (`"ADD COLUMN"`), not
+  `"ALTER TABLE"`.
+- The `result boolean` placeholder column that older Trino versions sent
+  for DDL was not seen on 484. Both forms are handled: neither has an
+  `updateCount`, and `execute()` ignores columns.
 - Trino rejects a trailing `;` in the statement text. We strip it (§5.7).
 
 ## 4. Public API
@@ -315,18 +324,23 @@ Reasoning:
   successful" principle.
 - For most of these statements, the server keeps no state of its own. The
   client was supposed to carry it, so nothing is left behind.
-- The exception is `START TRANSACTION`. Trino has already opened a
-  transaction, which is left to time out on the server. This is
-  acceptable until item 5, and it's documented.
+- The exception was expected to be `START TRANSACTION`, with Trino opening
+  a transaction that would be left to time out. **Verified otherwise:**
+  because we don't send `X-Trino-Transaction-Id`, Trino rejects
+  `START TRANSACTION` up front with `QueryException`
+  (`INCOMPATIBLE_CLIENT: Client does not support transactions`) and opens
+  nothing. The `X-Trino-Started-Transaction-Id` handling stays as a
+  fallback.
 
 Items 3 and 5 move each header from `unsupported` into handled state.
 
 ### 5.6 CLI (`src/main.cpp`)
 
 - `printTable()` checks `res.updateType` first. If it's set, it prints
-  `INSERT: 3 row(s)` or `CREATE TABLE` instead of the placeholder table.
-  This replaces the current `columns.empty()` check, which never matches
-  against a real server because of the `result` placeholder column.
+  `INSERT: 3 row(s)` or `CREATE TABLE` instead of an empty table.
+  This replaces the `columns.empty()` check alone, which doesn't match on
+  servers that send the `result` placeholder column (kept as a fallback;
+  Trino 484 sends no columns, see §3).
 - No new flag. `-q` already accepts any statement, and the CLI keeps
   calling `query()`, so `SELECT` output doesn't change.
 
@@ -361,7 +375,8 @@ string literal; that would need a SQL lexer.
   `applyPage`) on recorded pages:
   - `INSERT` with `updateCount` on a later page than the first;
   - `DELETE` with no `updateCount`;
-  - `CREATE TABLE` with the `result` placeholder;
+  - `CREATE TABLE` with the `result` placeholder, and `DROP TABLE` with
+    `"columns": []` as Trino 484 sends it;
   - a `SELECT` (`updateType` stays empty);
   - `BIGINT`-max `updateCount`.
 - `collectHeaderLine()`: CRLF stripping, reset on `HTTP/1.1 100` then
@@ -380,20 +395,30 @@ string literal; that would need a SQL lexer.
   bytes, and bad escapes (`%`, `%G1`).
 - Trailing `;` stripping.
 
-**Integration** (manual, local Trino with `memory` and `tpch` catalogs). Every
-case marked **verify** in §3:
-- `CREATE TABLE memory.default.t (id bigint, name varchar)`
-- `INSERT INTO ... VALUES (1,'a'),(2,'b')` returns `updateCount = 2`
-- CTAS from `tpch.tiny.nation`
-- `DELETE` on the memory connector (whether a count is reported)
-- `DROP TABLE`
-- `USE tpch.tiny`, then an unqualified `SELECT * FROM nation`
-- `SET SESSION query_max_run_time = '1m'`, then `SHOW SESSION` shows it;
-  `RESET SESSION query_max_run_time` clears it
-- `setSessionProperty()` with a value containing `,` and a space
-- `START TRANSACTION` throws (§5.5)
-- `SELECT 1;` succeeds
-- a failing `INSERT` (type mismatch) throws `QueryException`
+**Integration** (`test/trino-integration-test.cpp`, opt-in: skipped unless
+`TRINO_URI` is set). The planned checklist assumed a local Trino with the
+`memory` and `tpch` catalogs; the test was adapted to need only one
+writable catalog (`TRINO_CATALOG` / `TRINO_SCHEMA`, default
+`iceberg.default`) and generated data. It logs what the server returns for
+each statement and covers:
+- `CREATE TABLE`, `INSERT ... VALUES` (count 3), `INSERT` through
+  `query()` (the `rows bigint` column), `UPDATE`, `MERGE`, `DELETE` with 1
+  and 0 rows, CTAS (count 4), `ALTER TABLE ... ADD COLUMN`, `COMMENT`,
+  `DROP TABLE`;
+- a failing `INSERT` (type mismatch) throws `QueryException TYPE_MISMATCH`;
+- `execute()` on a multi-page `SELECT` and on `SELECT 1;`;
+- `USE catalog.schema`, `USE schema`, then an unqualified name; a failed
+  `USE` changes nothing;
+- `SET SESSION query_max_run_time = '1m'`, confirmed with `SHOW SESSION`,
+  then `RESET SESSION`; the same for a catalog property;
+- `setSessionProperty()` with a space, and with `,` and `=` (checked in
+  the server's error message for the invalid value);
+- `START TRANSACTION` fails; `PREPARE` throws `ProtocolException`
+  (`X-Trino-Added-Prepare`);
+- item 1's checklist: every value type, a 200,000-row multi-page result,
+  a streamed early stop, and syntax / missing-table / runtime errors.
+
+Scratch tables are named `trinocpp_it_<time>_<pid>` and dropped at the end.
 
 **Hygiene:** warning-free with `-Wall -Wextra`; unit tests under
 ASan/UBSan.
@@ -449,10 +474,22 @@ ASan/UBSan.
    fallback. Checked against a fake coordinator: `INSERT: 3 row(s)`,
    `CREATE TABLE`, `DELETE` (no count), a normal `SELECT` table, and `-j`
    unchanged.
-6. Run the integration checklist (§7) against a real Trino, which also
-   covers item 1's outstanding integration run. **Open:** deferred, and
-   the gate for tagging `v0.4.0`. Every §3 row marked **verify** is still
-   unconfirmed.
+6. ~~Run the integration checklist (§7) against a real Trino, which also
+   covers item 1's outstanding integration run.~~ Done against Trino 484
+   (5 nodes, HTTPS + basic auth, Iceberg): 67/67 checks, also clean under
+   ASan/UBSan. The CLI's `printTable()` was checked against the same
+   server (`CREATE TABLE`, `INSERT: 2 row(s)`, `DELETE: 1 row(s)`, `USE`,
+   `SET SESSION`). Findings:
+   - DDL and session statements return no columns at all, not the
+     `result boolean` placeholder (§3 corrected). No code change needed.
+   - `START TRANSACTION` is rejected by the server, so no transaction is
+     left open (§5.5 corrected).
+   - `ALTER TABLE` reports e.g. `"ADD COLUMN"` as its `updateType`.
+   - Iceberg reports `updateCount` for `UPDATE`, `MERGE` and `DELETE`,
+     including 0.
+   - Trino 484 bug, not ours: an invalid session value containing `%x`
+     makes the server fail with `GENERIC_INTERNAL_ERROR` while formatting
+     its own error message. The value itself arrives correctly decoded.
 7. ~~Update the README (an `execute()` example, `USE` / `SET SESSION`
    behavior, and the unsupported-statement note), the roadmap, and bump
    the version to 0.4.0.~~ Done.
