@@ -218,6 +218,8 @@ trino-cpp/
 │   ├── trino-protocol.h       # Internal: page and header parsing (not installed)
 │   ├── trino-protocol.cpp     # Internal: tcajson-based parser, session headers, URL coding
 │   ├── trino-param.cpp        # Param literals, sqlLiteral(), quoteIdentifier()
+│   ├── trino-insert.h         # Internal: multi-row INSERT builder (not installed)
+│   ├── trino-insert.cpp       # Internal: INSERT batching and error-line mapping
 │   └── main.cpp               # trinoquery CLI / table printer
 └── test/
     ├── trino-protocol-test.cpp     # Unit tests on recorded responses (make test)

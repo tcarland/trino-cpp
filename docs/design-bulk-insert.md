@@ -372,6 +372,13 @@ std::string  insertHeader ( const std::vector<std::string> & table,
   newline on every row after the first. The size of a row is computed
   before it's appended, and the line count includes any newlines inside
   the literals, so `rowForLine()` handles multi-line strings (§3).
+- `add()` checks first whether the row could fit in an empty statement,
+  and throws `std::length_error` if not, even with rows queued, so an
+  oversized row is reported before a batch is flushed for nothing. A
+  refused row (`false`) always fits after `clear()`.
+- Declared in the internal header `src/trino-insert.h` (not installed),
+  implemented in `src/trino-insert.cpp`; `units()` exposes the current
+  size for tests.
 - `rowForLine(L)` returns the last row whose first line is ≤ L, or
   nullopt for the header lines.
 - The header's own lines are counted too, so a quoted column name

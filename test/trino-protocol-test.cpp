@@ -1,9 +1,11 @@
 /*  Unit tests for Trino response parsing (src/trino-protocol.h), the
- *  public Value / QueryResult / QueryException types, and parameter
- *  literals / identifier quoting (Param, sqlLiteral, quoteIdentifier). No
- *  server needed: every response case feeds recorded bodies through the
- *  same code the Client uses.
+ *  public Value / QueryResult / QueryException types, parameter literals /
+ *  identifier quoting (Param, sqlLiteral, quoteIdentifier), and the INSERT
+ *  statement builder (src/trino-insert.h). No server needed: every
+ *  response case feeds recorded bodies through the same code the Client
+ *  uses.
  */
+#include "trino-insert.h"
 #include "trino-protocol.h"
 #include "trino-query.h"
 
@@ -30,10 +32,12 @@ using trino::ValueError;
 using trino::quoteIdentifier;
 using trino::sqlLiteral;
 using trino::detail::Page;
+using trino::detail::InsertBuilder;
 using trino::detail::SessionUpdate;
 using trino::detail::applyHeader;
 using trino::detail::applyPage;
 using trino::detail::collectHeaderLine;
+using trino::detail::insertHeader;
 using trino::detail::isValidSessionName;
 using trino::detail::mapImmediateLocation;
 using trino::detail::parsePage;
@@ -41,6 +45,7 @@ using trino::detail::remapImmediateError;
 using trino::detail::stripTrailingSemicolon;
 using trino::detail::urlDecode;
 using trino::detail::urlEncode;
+using trino::detail::utf16Length;
 using trino::detail::wrapExecuteImmediate;
 
 static int  g_checks   = 0;
@@ -1150,6 +1155,194 @@ testRemapImmediateError()
 }
 
 
+// ── INSERT builder (design-bulk-insert.md §5.3) ──────────────────────────
+
+static void
+testUtf16Length()
+{
+    CHECK(utf16Length("") == 0);
+    CHECK(utf16Length("abc") == 3);
+    CHECK(utf16Length("\xC3\xA9") == 1);                     // é, 2 bytes
+    CHECK(utf16Length("\xE2\x98\x83") == 1);                 // ☃, 3 bytes
+    CHECK(utf16Length("\xF0\x9F\x98\x80") == 2);             // 😀, a surrogate pair
+    CHECK(utf16Length("a\xF0\x9F\x98\x80\xC3\xA9\n") == 5);
+    CHECK(utf16Length(std::string("a\0b", 3)) == 3);
+}
+
+
+static void
+testInsertHeader()
+{
+    CHECK(insertHeader({ "t" }, {}) == "INSERT INTO \"t\" VALUES");
+    CHECK(insertHeader({ "s", "t" }, { "id" }) == "INSERT INTO \"s\".\"t\" (\"id\") VALUES");
+    CHECK(insertHeader({ "c", "s", "T" }, { "id", "we\"ird" })
+          == "INSERT INTO \"c\".\"s\".\"T\" (\"id\", \"we\"\"ird\") VALUES");
+    CHECK(insertHeader({ "a.b" }, { "x y" }) == "INSERT INTO \"a.b\" (\"x y\") VALUES");
+
+    CHECK_THROWS(std::invalid_argument, insertHeader({}, { "id" }));
+    CHECK_THROWS(std::invalid_argument, insertHeader({ "c", "" }, {}));
+    CHECK_THROWS(std::invalid_argument, insertHeader({ "t" }, { "id", "" }));
+    CHECK_THROWS(std::invalid_argument, insertHeader({ "t" }, { std::string("a\0b", 3) }));
+}
+
+
+static void
+testInsertBuilderSql()
+{
+    const std::string header = insertHeader({ "t" }, { "id", "name" });
+    InsertBuilder     b(header, 10, 1000);
+
+    CHECK(b.empty());
+    CHECK(b.rows() == 0);
+    CHECK(b.sql() == header);
+    CHECK(b.units() == header.size());
+
+    CHECK(b.add({ 1, "a" }));
+    CHECK(b.add({ 2, "it's" }));
+    CHECK(b.add({ nullptr, Param::date("2026-01-02") }));
+    CHECK(! b.empty());
+    CHECK(b.rows() == 3);
+    CHECK(b.sql() == "INSERT INTO \"t\" (\"id\", \"name\") VALUES\n"
+                     "(1, 'a'),\n"
+                     "(2, 'it''s'),\n"
+                     "(NULL, DATE '2026-01-02')");
+    CHECK(b.units() == b.sql().size());
+
+    CHECK_THROWS(std::invalid_argument, b.add(Params{}));
+    CHECK(b.rows() == 3);
+
+    // clear() starts over with the same header.
+    b.clear();
+    CHECK(b.empty());
+    CHECK(b.sql() == header);
+    CHECK(b.units() == header.size());
+    CHECK(b.rowForLine(2) == std::nullopt);
+    CHECK(b.add({ 3, "c" }));
+    CHECK(b.sql() == header + "\n(3, 'c')");
+    CHECK(b.rowForLine(2) == std::optional<size_t>(0));
+
+    // Constructor limits.
+    CHECK_THROWS(std::invalid_argument, InsertBuilder(header, 0, 1000));
+    CHECK_THROWS(std::invalid_argument, InsertBuilder(header, 1, header.size() - 1));
+
+    InsertBuilder tight(header, 1, header.size());                // header only: no row fits
+    CHECK_THROWS(std::length_error, tight.add({ 1, "a" }));
+    CHECK(tight.empty());
+    CHECK(tight.sql() == header);
+}
+
+
+static void
+testInsertBuilderLimits()
+{
+    const std::string header = insertHeader({ "t" }, {});        // 22 units
+    CHECK(header.size() == 22);
+
+    // maxRows.
+    InsertBuilder r(header, 2, 1000);
+    CHECK(r.add({ 1 }));
+    CHECK(r.add({ 2 }));
+    std::string full = r.sql();
+    CHECK(! r.add({ 3 }));
+    CHECK(r.rows() == 2);
+    CHECK(r.sql() == full);                                       // a refused row leaves no trace
+    r.clear();
+    CHECK(r.add({ 3 }));
+    CHECK(r.sql() == header + "\n(3)");
+
+    // maxChars, exactly: "\n(1)" is 4 units, ",\n(2)" is 5.
+    InsertBuilder exact(header, 100, 22 + 4 + 5);
+    CHECK(exact.add({ 1 }));
+    CHECK(exact.add({ 2 }));
+    CHECK(exact.units() == 31);
+    CHECK(! exact.add({ 3 }));
+
+    InsertBuilder under(header, 100, 22 + 4 + 5 - 1);
+    CHECK(under.add({ 1 }));
+    CHECK(! under.add({ 2 }));
+    CHECK(under.rows() == 1);
+
+    // Emoji count 2: "\n('😀')" is 7 units (9 bytes), ",\n('😀')" is 8.
+    const Params emoji = { "\xF0\x9F\x98\x80" };
+
+    InsertBuilder e1(header, 100, 22 + 7);
+    CHECK(e1.add(emoji));
+    CHECK(e1.units() == 29);
+    CHECK(e1.sql().size() == 31);
+    CHECK(! e1.add(emoji));
+
+    InsertBuilder e2(header, 100, 22 + 7 + 8);
+    CHECK(e2.add(emoji));
+    CHECK(e2.add(emoji));
+    CHECK(e2.units() == 37);
+    CHECK(! e2.add({ 1 }));                                       // ",\n(1)" needs 5 more
+
+    InsertBuilder e3(header, 100, 22 + 7 - 1);                    // one unit short
+    CHECK_THROWS(std::length_error, e3.add(emoji));
+    CHECK(e3.empty());
+
+    // A row too large for any statement throws at once, even with rows
+    // queued; one that only doesn't fit after them is refused.
+    InsertBuilder big(header, 100, 40);
+    CHECK(big.add({ 1 }));
+    CHECK(! big.add({ std::string(12, 'x') }));                   // ",\n('x..x')" = 18; 26 + 18 > 40
+    CHECK_THROWS(std::length_error, big.add({ std::string(20, 'x') }));   // 22 + 25 > 40
+    CHECK(big.rows() == 1);
+    big.clear();
+    CHECK(big.add({ std::string(12, 'x') }));                     // 22 + 17 <= 40
+
+    // A full statement (maxRows) still reports an oversized row.
+    InsertBuilder one(header, 1, 40);
+    CHECK(one.add({ 1 }));
+    CHECK_THROWS(std::length_error, one.add({ std::string(20, 'x') }));
+}
+
+
+static void
+testInsertBuilderLines()
+{
+    using Row = std::optional<size_t>;
+
+    // One header line; rows on lines 2, 3, 4.
+    InsertBuilder b(insertHeader({ "t" }, {}), 100, 1000);
+    CHECK(b.rowForLine(2) == std::nullopt);                       // no rows yet
+    CHECK(b.add({ 1 }));
+    CHECK(b.add({ 2 }));
+    CHECK(b.add({ 3 }));
+    CHECK(b.rowForLine(1) == std::nullopt);                       // header (TYPE_MISMATCH at 1:54)
+    CHECK(b.rowForLine(2) == Row(0));
+    CHECK(b.rowForLine(3) == Row(1));
+    CHECK(b.rowForLine(4) == Row(2));
+    CHECK(b.rowForLine(5) == std::nullopt);
+    CHECK(b.rowForLine(0) == std::nullopt);
+    CHECK(b.rowForLine(-1) == std::nullopt);
+
+    // Newlines inside literals: row 0 spans lines 2-3, row 1 is line 4,
+    // row 2 spans 5-7, row 3 is line 8 (the §3 probe: line 6 after a
+    // string with two newlines).
+    InsertBuilder m(insertHeader({ "t" }, {}), 100, 1000);
+    CHECK(m.add({ "a\nb" }));
+    CHECK(m.add({ "x" }));
+    CHECK(m.add({ "c\n\nd" }));
+    CHECK(m.add({ "y" }));
+    CHECK(m.rowForLine(2) == Row(0));
+    CHECK(m.rowForLine(3) == Row(0));
+    CHECK(m.rowForLine(4) == Row(1));
+    CHECK(m.rowForLine(5) == Row(2));
+    CHECK(m.rowForLine(7) == Row(2));
+    CHECK(m.rowForLine(8) == Row(3));
+    CHECK(m.rowForLine(9) == std::nullopt);
+
+    // A newline inside a quoted column name makes the header two lines.
+    InsertBuilder h(insertHeader({ "t" }, { "a\nb" }), 100, 1000);
+    CHECK(h.add({ 1 }));
+    CHECK(h.add({ 2 }));
+    CHECK(h.rowForLine(2) == std::nullopt);
+    CHECK(h.rowForLine(3) == Row(0));
+    CHECK(h.rowForLine(4) == Row(1));
+}
+
+
 // ----------------------------------------------------------------------
 
 int
@@ -1181,6 +1374,11 @@ main()
     testWrapExecuteImmediate();
     testMapImmediateLocation();
     testRemapImmediateError();
+    testUtf16Length();
+    testInsertHeader();
+    testInsertBuilderSql();
+    testInsertBuilderLimits();
+    testInsertBuilderLines();
 
     std::cout << (g_checks - g_failures) << "/" << g_checks << " checks passed\n";
     return g_failures == 0 ? 0 : 1;
