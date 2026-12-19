@@ -1,7 +1,8 @@
-/*  Unit tests for Trino response parsing (src/trino-protocol.h) and the
- *  public Value / QueryResult / QueryException types. No server needed:
- *  every case feeds recorded response bodies through the same code the
- *  Client uses.
+/*  Unit tests for Trino response parsing (src/trino-protocol.h), the
+ *  public Value / QueryResult / QueryException types, and parameter
+ *  literals / identifier quoting (Param, sqlLiteral, quoteIdentifier). No
+ *  server needed: every response case feeds recorded bodies through the
+ *  same code the Client uses.
  */
 #include "trino-protocol.h"
 #include "trino-query.h"
@@ -10,16 +11,24 @@
 #include <cstdint>
 #include <iostream>
 #include <limits>
+#include <optional>
+#include <stdexcept>
 #include <string>
+#include <string_view>
+#include <type_traits>
 #include <vector>
 
 using trino::Column;
+using trino::Param;
+using trino::Params;
 using trino::ProtocolException;
 using trino::QueryException;
 using trino::QueryResult;
 using trino::Row;
 using trino::Value;
 using trino::ValueError;
+using trino::quoteIdentifier;
+using trino::sqlLiteral;
 using trino::detail::Page;
 using trino::detail::SessionUpdate;
 using trino::detail::applyHeader;
@@ -727,6 +736,165 @@ testUrlCoding()
 }
 
 
+// Overload set: what may and may not become a Param.
+static_assert(std::is_constructible_v<Param, int8_t>);
+static_assert(std::is_constructible_v<Param, uint8_t>);
+static_assert(std::is_constructible_v<Param, char *>);
+static_assert(std::is_constructible_v<Param, std::optional<std::string>>);
+static_assert(! std::is_constructible_v<Param, char>);            // not a number
+static_assert(! std::is_constructible_v<Param, const int *>);     // not a bool
+static_assert(! std::is_constructible_v<Param, const void *>);
+static_assert(! std::is_constructible_v<Param, long double>);     // ambiguous
+
+
+static void
+testParamScalars()
+{
+    std::optional<int>  noInt;
+    const char        * nullStr = nullptr;
+
+    CHECK(Param(nullptr).literal() == "NULL");
+    CHECK(Param(std::nullopt).literal() == "NULL");
+    CHECK(Param(noInt).literal() == "NULL");
+    CHECK(Param(nullStr).literal() == "NULL");
+    CHECK(Param(std::optional<int>(7)).literal() == "7");
+    CHECK(Param(std::optional<std::string>("o'k")).literal() == "'o''k'");
+
+    CHECK(Param(true).literal() == "true");
+    CHECK(Param(false).literal() == "false");
+
+    CHECK(Param(0).literal() == "0");
+    CHECK(Param(-1).literal() == "-1");
+    CHECK(Param(static_cast<int8_t>(-5)).literal() == "-5");
+    CHECK(Param(static_cast<uint8_t>(200)).literal() == "200");
+    CHECK(Param(static_cast<short>(-300)).literal() == "-300");
+    CHECK(Param(3000000000u).literal() == "3000000000");
+    CHECK(Param(std::numeric_limits<int64_t>::min()).literal() == "-9223372036854775808");
+    CHECK(Param(std::numeric_limits<int64_t>::max()).literal() == "9223372036854775807");
+    CHECK(Param(static_cast<uint64_t>(std::numeric_limits<int64_t>::max())).literal()
+          == "9223372036854775807");
+    CHECK_THROWS(std::out_of_range,
+                 Param(static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1));
+    CHECK_THROWS(std::out_of_range, Param(std::numeric_limits<uint64_t>::max()));
+
+    const double inf = std::numeric_limits<double>::infinity();
+    CHECK(Param(1.5).literal() == "DOUBLE '1.5'");
+    CHECK(Param(0.1).literal() == "DOUBLE '0.1'");
+    CHECK(Param(1e20).literal() == "DOUBLE '1e+20'");
+    CHECK(Param(-0.0).literal() == "DOUBLE '-0'");
+    CHECK(Param(std::numeric_limits<double>::denorm_min()).literal() == "DOUBLE '5e-324'");
+    CHECK(Param(std::numeric_limits<double>::max()).literal()
+          == "DOUBLE '1.7976931348623157e+308'");
+    CHECK(Param(std::nan("")).literal() == "DOUBLE 'NaN'");
+    CHECK(Param(inf).literal() == "DOUBLE 'Infinity'");
+    CHECK(Param(-inf).literal() == "DOUBLE '-Infinity'");
+
+    CHECK(Param(1.5f).literal() == "REAL '1.5'");
+    CHECK(Param(0.1f).literal() == "REAL '0.1'");
+    CHECK(Param(std::numeric_limits<float>::quiet_NaN()).literal() == "REAL 'NaN'");
+    CHECK(Param(-std::numeric_limits<float>::infinity()).literal() == "REAL '-Infinity'");
+}
+
+
+static void
+testParamStrings()
+{
+    CHECK(Param("").literal() == "''");
+    CHECK(Param("it's").literal() == "'it''s'");
+    CHECK(Param("''").literal() == "''''''");
+    CHECK(Param("'; DROP TABLE t; --").literal() == "'''; DROP TABLE t; --'");
+    CHECK(Param(std::string("a\\b\nc")).literal() == "'a\\b\nc'");     // no escapes
+    CHECK(Param(std::string("a\0b", 3)).literal() == std::string("'a\0b'", 5));
+    CHECK(Param(std::string_view("x'y")).literal() == "'x''y'");
+
+    char buf[] = "mutable";
+    CHECK(Param(buf).literal() == "'mutable'");
+
+    // Valid UTF-8: 2-, 3- and 4-byte sequences, and the range limits.
+    CHECK(Param("h\xC3\xA9 \xE2\x98\x83 \xF0\x9F\x98\x80").literal()
+          == "'h\xC3\xA9 \xE2\x98\x83 \xF0\x9F\x98\x80'");
+    CHECK(Param("\xED\x9F\xBF").literal() == "'\xED\x9F\xBF'");            // U+D7FF
+    CHECK(Param("\xEE\x80\x80").literal() == "'\xEE\x80\x80'");            // U+E000
+    CHECK(Param("\xF4\x8F\xBF\xBF").literal() == "'\xF4\x8F\xBF\xBF'");    // U+10FFFF
+
+    // Invalid UTF-8.
+    CHECK_THROWS(std::invalid_argument, Param("\x80"));                  // lone continuation
+    CHECK_THROWS(std::invalid_argument, Param("a\xC3"));                 // truncated
+    CHECK_THROWS(std::invalid_argument, Param("\xE2\x98"));              // truncated
+    CHECK_THROWS(std::invalid_argument, Param("\xC3\x41"));              // bad continuation
+    CHECK_THROWS(std::invalid_argument, Param("\xC0\xAF"));              // overlong '/'
+    CHECK_THROWS(std::invalid_argument, Param("\xE0\x80\xAF"));          // overlong
+    CHECK_THROWS(std::invalid_argument, Param("\xF0\x80\x80\xAF"));      // overlong
+    CHECK_THROWS(std::invalid_argument, Param("\xED\xA0\x80"));          // surrogate
+    CHECK_THROWS(std::invalid_argument, Param("\xF4\x90\x80\x80"));      // above U+10FFFF
+    CHECK_THROWS(std::invalid_argument, Param("\xFF"));
+    CHECK_THROWS(std::invalid_argument, Param(std::string("ok\xFE")));
+    CHECK_THROWS(std::invalid_argument, Param(std::string_view("\xC1\xBF")));
+}
+
+
+static void
+testParamFactories()
+{
+    CHECK(Param::decimal("-12.34").literal() == "DECIMAL '-12.34'");
+    CHECK(Param::date("2026-01-02").literal() == "DATE '2026-01-02'");
+    CHECK(Param::time("01:02:03.5").literal() == "TIME '01:02:03.5'");
+    CHECK(Param::timestamp("2026-01-02 03:04:05.123 UTC").literal()
+          == "TIMESTAMP '2026-01-02 03:04:05.123 UTC'");
+    CHECK(Param::decimal("1'2").literal() == "DECIMAL '1''2'");     // Trino rejects it, safely
+    CHECK_THROWS(std::invalid_argument, Param::date("\xC3"));
+
+    CHECK(Param::varbinary("").literal() == "X''");
+    CHECK(Param::varbinary(std::string_view("\x00\xFF\x1a'", 4)).literal() == "X'00FF1A27'");
+
+    CHECK(Param::typed("uuid", "12151fd2-7586-11e9-8f9e-2a86e4085a59").literal()
+          == "UUID '12151fd2-7586-11e9-8f9e-2a86e4085a59'");
+    CHECK(Param::typed("IpAddress", "10.0.0.1").literal() == "IPADDRESS '10.0.0.1'");
+    CHECK(Param::typed("t_2", "a'b").literal() == "T_2 'a''b'");
+
+    for ( const char * bad : { "", "1abc", "_x", "double precision", "varchar(3)",
+                               "a;", "a--", "a/*", "a'", "a\"", "x\n", "caf\xC3\xA9" } )
+    {
+        CHECK_THROWS(std::invalid_argument, Param::typed(bad, "v"));
+    }
+    CHECK_THROWS(std::invalid_argument, Param::typed(std::string_view("a\0b", 3), "v"));
+    CHECK_THROWS(std::invalid_argument, Param::typed("json", "\xFF"));
+
+    // sqlLiteral() and a braced Params list.
+    CHECK(sqlLiteral(Param("x")) == "'x'");
+    CHECK(sqlLiteral(42) == "42");
+
+    std::string s = "s";
+    Params ps = { 42, "a", s, nullptr, std::nullopt, 1.5, true, Param::date("2026-01-02") };
+    std::vector<std::string> lits;
+    for ( const auto & p : ps )
+        lits.push_back(p.literal());
+    CHECK(( lits == std::vector<std::string>{ "42", "'a'", "'s'", "NULL", "NULL",
+                                              "DOUBLE '1.5'", "true", "DATE '2026-01-02'" } ));
+}
+
+
+static void
+testQuoteIdentifier()
+{
+    CHECK(quoteIdentifier("t") == "\"t\"");
+    CHECK(quoteIdentifier("we\"ird col") == "\"we\"\"ird col\"");
+    CHECK(quoteIdentifier("a.b") == "\"a.b\"");                   // one name, not two
+    CHECK(quoteIdentifier("\"") == "\"\"\"\"");
+    CHECK(quoteIdentifier("MixedCase") == "\"MixedCase\"");
+    CHECK_THROWS(std::invalid_argument, quoteIdentifier(""));
+    CHECK_THROWS(std::invalid_argument, quoteIdentifier(std::string("a\0b", 3)));
+
+    std::string table = "orders";
+    CHECK(quoteIdentifier({ "hive", "web", table }) == "\"hive\".\"web\".\"orders\"");
+    CHECK(quoteIdentifier({ "web", "t" }) == "\"web\".\"t\"");
+    CHECK(quoteIdentifier({ "t" }) == "\"t\"");
+    CHECK(quoteIdentifier(std::vector<std::string>{ "a\"b", "c.d" }) == "\"a\"\"b\".\"c.d\"");
+    CHECK_THROWS(std::invalid_argument, quoteIdentifier(std::vector<std::string>{}));
+    CHECK_THROWS(std::invalid_argument, quoteIdentifier({ "hive", "" }));
+}
+
+
 // ----------------------------------------------------------------------
 
 int
@@ -749,6 +917,10 @@ main()
     testUrlCoding();
     testSessionNames();
     testStripSemicolon();
+    testParamScalars();
+    testParamStrings();
+    testParamFactories();
+    testQuoteIdentifier();
 
     std::cout << (g_checks - g_failures) << "/" << g_checks << " checks passed\n";
     return g_failures == 0 ? 0 : 1;
