@@ -250,6 +250,10 @@ std::string  wrapExecuteImmediate ( const std::string & sql,
 // Returns nullopt if the position is in the USING list.
 std::optional<std::pair<int,int>>
 mapImmediateLocation ( const std::string & sql, int line, int column );
+
+// `ex` with line/column and a matching "line L:C: " message prefix mapped.
+QueryException  remapImmediateError ( const QueryException & ex,
+                                      const std::string    & sql );
 ```
 
 `USING` goes on its own line, after the statement. That makes the mapping
@@ -267,14 +271,17 @@ the line rule get a unit test from the §3 data and an integration test,
 so a future Trino change is caught.
 
 `runQuery()` gains an optional "wrapped statement" context. When a
-`QueryException` comes back for a wrapped statement, it is rethrown with
-the mapped `line()` / `column()`, and a leading `line L:C: ` in
-`message()` is rewritten to the mapped position. If mapping returns
-nullopt, line and column become -1 and the message is left as Trino sent
-it. `errorName`, `errorCode`, `errorType` and `queryId` are unchanged.
+`QueryException` comes back for a wrapped statement, it is rethrown as
+`remapImmediateError(ex, sql)`: mapped `line()` / `column()`, and a
+leading `line L:C: ` in `message()` (only when it matches the reported
+position) rewritten to the mapped position. If mapping returns nullopt,
+line and column become -1 and the message is left as Trino sent it.
+`errorName`, `errorCode`, `errorType` and `queryId` are unchanged.
 
 `stripTrailingSemicolon()` runs on the caller's SQL before wrapping
-(a `;` inside the quoted statement is a Trino syntax error).
+(a `;` inside the quoted statement is a Trino syntax error), and
+`mapImmediateLocation()` strips it the same way before counting lines, so
+a `;` on its own last line can't shift the `USING` line.
 
 ### 5.4 Prepared-statement headers
 
@@ -441,14 +448,17 @@ must be trusted, and a new overload
     `std::to_chars` output parses back to the same value;
   - strings with `'`, `''`, NUL, `\`, newlines, multi-byte UTF-8;
     invalid UTF-8 (per §10, question 3);
-  - `Param::typed()` accepting `timestamp(6) with time zone` and rejecting
-    `int; DROP`, `x--`, `x/*`, quotes.
+  - `Param::typed()` accepting `uuid` / `IpAddress` / `t_2` and rejecting
+    `double precision`, `varchar(3)`, `a;`, `a--`, `a/*`, quotes, NUL,
+    non-ASCII.
 - `quoteIdentifier()`: plain, embedded `"`, dots, empty and NUL rejected,
   multi-part.
 - `wrapExecuteImmediate()`: quote doubling, no params, several params,
   `;` stripped first.
 - `mapImmediateLocation()`: every §3 case, and a position on the `USING`
   line (nullopt).
+- `remapImmediateError()`: mapped message prefix, `USING`-line error
+  (-1 / -1, message kept), message without a prefix, non-matching prefix.
 - `applyHeader()`: the exact `X-Trino-Added-Prepare` value from §3 (decodes
   to the server's multi-line SQL), comma-joined adds, deallocate, add then
   deallocate in one statement, bad escape, empty name.

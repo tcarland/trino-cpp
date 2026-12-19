@@ -95,6 +95,43 @@ std::string  stripTrailingSemicolon ( const std::string & sql );
  **/
 bool  isValidSessionName ( const std::string & name );
 
+
+// ── EXECUTE IMMEDIATE (parameter binding) ──────────────────────────────────────
+
+/** The statement Client sends for query(sql, params):
+  *
+  *   EXECUTE IMMEDIATE '<sql, trailing ; stripped, ' doubled>'
+  *   USING <lit1>, <lit2>, ...
+  *
+  * USING is on its own line so error positions can be mapped back (see
+  * mapImmediateLocation()). It is omitted when `params` is empty.
+ **/
+std::string  wrapExecuteImmediate ( const std::string        & sql,
+                                    const std::vector<Param> & params );
+
+
+/** Map an error position reported for wrapExecuteImmediate(sql, ...) back
+  * to `sql`. With `n` lines in sql (after stripTrailingSemicolon(); lines
+  * end at '\n'):
+  *   - lines 1..n are the statement: same line, column - 19 (the length
+  *     of "EXECUTE IMMEDIATE '"; Trino shifts every line by that much);
+  *   - anything else (the USING line, or a position that maps before
+  *     column 1) has no position in sql: nullopt.
+  * @return  { line, column }, 1-based.
+ **/
+std::optional<std::pair<int, int>>
+mapImmediateLocation ( const std::string & sql, int line, int column );
+
+
+/** `ex`, raised by wrapExecuteImmediate(sql, ...), with its position
+  * mapped by mapImmediateLocation(). A leading "line L:C: " in message()
+  * that matches the reported position is rewritten too. If the position
+  * doesn't map, line and column become -1 and the message is kept as
+  * Trino sent it. All other fields are unchanged.
+ **/
+QueryException  remapImmediateError ( const QueryException & ex,
+                                      const std::string    & sql );
+
 /** One parsed response page from /v1/statement or a nextUri. **/
 struct Page {
     std::string                  queryId;

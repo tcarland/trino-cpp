@@ -35,10 +35,13 @@ using trino::detail::applyHeader;
 using trino::detail::applyPage;
 using trino::detail::collectHeaderLine;
 using trino::detail::isValidSessionName;
+using trino::detail::mapImmediateLocation;
 using trino::detail::parsePage;
+using trino::detail::remapImmediateError;
 using trino::detail::stripTrailingSemicolon;
 using trino::detail::urlDecode;
 using trino::detail::urlEncode;
+using trino::detail::wrapExecuteImmediate;
 
 static int  g_checks   = 0;
 static int  g_failures = 0;
@@ -895,6 +898,103 @@ testQuoteIdentifier()
 }
 
 
+static void
+testWrapExecuteImmediate()
+{
+    CHECK(wrapExecuteImmediate("SELECT ? AS a, ? AS b", { 1, "x" })
+          == "EXECUTE IMMEDIATE 'SELECT ? AS a, ? AS b'\nUSING 1, 'x'");
+    CHECK(wrapExecuteImmediate("SELECT 'a''b', ?", { "it's" })
+          == "EXECUTE IMMEDIATE 'SELECT ''a''''b'', ?'\nUSING 'it''s'");
+    CHECK(wrapExecuteImmediate("SELECT ?;  \n", { nullptr })
+          == "EXECUTE IMMEDIATE 'SELECT ?'\nUSING NULL");
+    CHECK(wrapExecuteImmediate("SELECT 1,\n ?", { Param::date("2026-01-02") })
+          == "EXECUTE IMMEDIATE 'SELECT 1,\n ?'\nUSING DATE '2026-01-02'");
+    CHECK(wrapExecuteImmediate("SELECT 1", {}) == "EXECUTE IMMEDIATE 'SELECT 1'");
+    CHECK(wrapExecuteImmediate("", {}) == "EXECUTE IMMEDIATE ''");
+
+    // A value is never inside the quoted statement, so it isn't escaped twice.
+    CHECK(wrapExecuteImmediate("SELECT ?", { "'" }) == "EXECUTE IMMEDIATE 'SELECT ?'\nUSING ''''");
+}
+
+
+static void
+testMapImmediateLocation()
+{
+    using Pos = std::optional<std::pair<int, int>>;
+    auto at   = [] ( int l, int c ) { return Pos(std::make_pair(l, c)); };
+
+    // Positions observed on Trino 484 (design-prepared-statements.md §3):
+    // statement, reported for the wrapped text, plain position.
+    CHECK(mapImmediateLocation("SELECT 'a''b', 'c' FROMM x", 1, 45) == at(1, 26));
+    CHECK(mapImmediateLocation("SELECT 1,\n 'q', 'r' FROMM x", 2, 36) == at(2, 17));
+    CHECK(mapImmediateLocation("SELECT 1\n\n   FROMM x", 3, 29) == at(3, 10));
+    CHECK(mapImmediateLocation("SELECT 'h\xC3\xA9\xE2\x98\x83', 'x' FROMM y", 1, 44) == at(1, 25));
+    CHECK(mapImmediateLocation("SELECT '\xF0\x9F\x98\x80', 'x' FROMM y", 1, 42) == at(1, 23));
+    CHECK(mapImmediateLocation("SELECT * FROM nosuch_t WHERE 'it''s' = ?", 1, 34) == at(1, 15));
+    CHECK(mapImmediateLocation("SELECT ?, ?", 1, 20) == at(1, 1));      // wrong parameter count
+    CHECK(mapImmediateLocation("SELECT 1,\n ? FROMM x", 2, 29) == at(2, 10));
+
+    // The USING line (an error in a parameter literal) has no position in sql.
+    CHECK(mapImmediateLocation("SELECT 1,\n ?", 3, 7) == std::nullopt);
+    CHECK(mapImmediateLocation("SELECT ?", 2, 7) == std::nullopt);
+    CHECK(mapImmediateLocation("SELECT ?\n;\n", 2, 1) == std::nullopt);   // ';' line is stripped
+
+    // Out of range or not reported.
+    CHECK(mapImmediateLocation("SELECT ?", 1, 19) == std::nullopt);
+    CHECK(mapImmediateLocation("SELECT ?", 0, 25) == std::nullopt);
+    CHECK(mapImmediateLocation("SELECT ?", -1, -1) == std::nullopt);
+}
+
+
+static void
+testRemapImmediateError()
+{
+    // Statement error: position and message prefix both mapped.
+    const std::string sql1 = "SELECT 1,\n ? FROMM x";
+    QueryException    e1("line 2:29: mismatched input 'FROMM'. Expecting: <EOF>",
+                         "q1", "SYNTAX_ERROR", 1, "USER_ERROR", 2, 29);
+    QueryException    m1 = remapImmediateError(e1, sql1);
+    CHECK(m1.line() == 2);
+    CHECK(m1.column() == 10);
+    CHECK(m1.message() == "line 2:10: mismatched input 'FROMM'. Expecting: <EOF>");
+    CHECK(m1.queryId() == "q1");
+    CHECK(m1.errorName() == "SYNTAX_ERROR");
+    CHECK(m1.errorCode() == 1);
+    CHECK(m1.errorType() == "USER_ERROR");
+    CHECK(std::string(m1.what()).find("line 2:10") != std::string::npos);
+    CHECK(std::string(m1.what()).find("2:29") == std::string::npos);
+
+    // Parameter literal error (USING line): no position, message kept.
+    QueryException e2("line 3:7: '2026-13-45' is not a valid DATE literal",
+                      "q2", "INVALID_LITERAL", 2, "USER_ERROR", 3, 7);
+    QueryException m2 = remapImmediateError(e2, "SELECT 1,\n ?");
+    CHECK(m2.line() == -1);
+    CHECK(m2.column() == -1);
+    CHECK(m2.message() == e2.message());
+    CHECK(m2.errorName() == "INVALID_LITERAL");
+
+    // No prefix in the message: only the position changes.
+    QueryException e3("Incorrect number of parameters: expected 2 but found 1",
+                      "q3", "INVALID_PARAMETER_USAGE", 3, "USER_ERROR", 1, 20);
+    QueryException m3 = remapImmediateError(e3, "SELECT ?, ?");
+    CHECK(m3.line() == 1);
+    CHECK(m3.column() == 1);
+    CHECK(m3.message() == e3.message());
+
+    // A prefix that doesn't match the reported position is left alone.
+    QueryException e4("line 1:5: something", "q4", "X", 4, "USER_ERROR", 1, 25);
+    QueryException m4 = remapImmediateError(e4, "SELECT 1");
+    CHECK(m4.column() == 6);
+    CHECK(m4.message() == "line 1:5: something");
+
+    // No position at all.
+    QueryException e5("line 1:20: x", "q5", "X", 5, "USER_ERROR");
+    QueryException m5 = remapImmediateError(e5, "SELECT 1");
+    CHECK(m5.line() == -1);
+    CHECK(m5.message() == "line 1:20: x");
+}
+
+
 // ----------------------------------------------------------------------
 
 int
@@ -921,6 +1021,9 @@ main()
     testParamStrings();
     testParamFactories();
     testQuoteIdentifier();
+    testWrapExecuteImmediate();
+    testMapImmediateLocation();
+    testRemapImmediateError();
 
     std::cout << (g_checks - g_failures) << "/" << g_checks << " checks passed\n";
     return g_failures == 0 ? 0 : 1;

@@ -547,5 +547,112 @@ applyPage ( QueryResult & result, Page & page, const RowHandler * handler )
     return true;
 }
 
+
+// ── EXECUTE IMMEDIATE ────────────────────────────────────────────────────────
+
+namespace {
+
+const std::string  kImmediatePrefix = "EXECUTE IMMEDIATE '";
+
+
+/** Parse a leading "line L:C: " from `msg`.
+  * @return  the length of the prefix, or 0 if there is none.
+ **/
+size_t
+parseLinePrefix ( const std::string & msg, int & line, int & column )
+{
+    static const std::string tag = "line ";
+
+    if ( msg.compare(0, tag.size(), tag) != 0 )
+        return 0;
+
+    size_t pos   = tag.size();
+    auto   digits = [&] ( int & out ) -> bool
+    {
+        size_t start = pos;
+        long   v     = 0;
+        while ( pos < msg.size() && msg[pos] >= '0' && msg[pos] <= '9' && pos - start < 9 )
+            v = v * 10 + (msg[pos++] - '0');
+        out = static_cast<int>(v);
+        return pos > start;
+    };
+
+    if ( ! digits(line) || pos >= msg.size() || msg[pos++] != ':' )
+        return 0;
+    if ( ! digits(column) || msg.compare(pos, 2, ": ") != 0 )
+        return 0;
+
+    return pos + 2;
+}
+
+} // namespace
+
+
+std::string
+wrapExecuteImmediate ( const std::string        & sql,
+                       const std::vector<Param> & params )
+{
+    const std::string stmt = stripTrailingSemicolon(sql);
+
+    std::string out = kImmediatePrefix;
+    out.reserve(out.size() + stmt.size() + 16 + params.size() * 8);
+
+    for ( char c : stmt )
+    {
+        if ( c == '\'' )
+            out += '\'';
+        out += c;
+    }
+    out += '\'';
+
+    for ( size_t i = 0; i < params.size(); ++i )
+    {
+        out += ( i == 0 ) ? "\nUSING " : ", ";
+        out += params[i].literal();
+    }
+    return out;
+}
+
+
+std::optional<std::pair<int, int>>
+mapImmediateLocation ( const std::string & sql, int line, int column )
+{
+    const std::string stmt  = stripTrailingSemicolon(sql);
+    const int         lines = 1 + static_cast<int>(std::count(stmt.begin(), stmt.end(), '\n'));
+    const int         shift = static_cast<int>(kImmediatePrefix.size());
+
+    if ( line < 1 || line > lines || column - shift < 1 )
+        return std::nullopt;
+
+    return std::make_pair(line, column - shift);
+}
+
+
+QueryException
+remapImmediateError ( const QueryException & ex, const std::string & sql )
+{
+    auto mapped = mapImmediateLocation(sql, ex.line(), ex.column());
+
+    if ( ! mapped )
+    {
+        return QueryException(ex.message(), ex.queryId(), ex.errorName(),
+                              ex.errorCode(), ex.errorType(), -1, -1);
+    }
+
+    std::string message = ex.message();
+    int         mline   = 0;
+    int         mcol    = 0;
+    size_t      plen    = parseLinePrefix(message, mline, mcol);
+
+    if ( plen > 0 && mline == ex.line() && mcol == ex.column() )
+    {
+        message = "line " + std::to_string(mapped->first) + ":" +
+                  std::to_string(mapped->second) + ": " + message.substr(plen);
+    }
+
+    return QueryException(message, ex.queryId(), ex.errorName(), ex.errorCode(),
+                          ex.errorType(), mapped->first, mapped->second);
+}
+
 } // namespace detail
 } // namespace trino
