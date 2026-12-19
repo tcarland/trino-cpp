@@ -182,7 +182,8 @@ finishes successfully:
 |---|---|---|
 | `X-Trino-Set-Catalog`, `X-Trino-Set-Schema` | `USE` | Updates `catalog()` / `schema()` |
 | `X-Trino-Set-Session`, `X-Trino-Clear-Session` | `SET SESSION`, `RESET SESSION` | Updates `sessionProperties()` |
-| `X-Trino-Added-Prepare`, `X-Trino-Set-Role`, ... | `PREPARE`, `SET ROLE`, ... | Not supported yet: throws `ProtocolException` |
+| `X-Trino-Added-Prepare`, `X-Trino-Deallocated-Prepare` | `PREPARE`, `DEALLOCATE PREPARE` | Updates `preparedStatements()`, sent back as `X-Trino-Prepared-Statement` |
+| `X-Trino-Set-Role`, `X-Trino-Set-Path`, ... | `SET ROLE`, `SET PATH`, ... | Not supported yet: throws `ProtocolException` |
 
 ### Response fields used
 
@@ -332,8 +333,8 @@ client.resetSessionProperty("query_max_run_time");
 ```
 
 Statements that need client state this library doesn't carry yet
-(`PREPARE`, `DEALLOCATE PREPARE`, `SET ROLE`, `SET PATH`,
-`SET SESSION AUTHORIZATION`) throw `trino::ProtocolException` after they
+(`SET ROLE`, `SET PATH`, `SET SESSION AUTHORIZATION`) throw
+`trino::ProtocolException` after they
 complete, rather than appearing to succeed while having no effect. Any
 `USE` or session change returned by the same statement is still applied.
 

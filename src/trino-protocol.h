@@ -45,11 +45,13 @@ void  collectHeaderLine ( std::vector<std::string> & headers,
   * accumulated over every page of one statement.
  **/
 struct SessionUpdate {
-    std::optional<std::string>          setCatalog;      // X-Trino-Set-Catalog
-    std::optional<std::string>          setSchema;       // X-Trino-Set-Schema
-    std::map<std::string, std::string>  setSession;      // X-Trino-Set-Session (values decoded)
-    std::vector<std::string>            clearSession;    // X-Trino-Clear-Session
-    std::vector<std::string>            unsupported;     // canonical names of other state headers seen
+    std::optional<std::string>          setCatalog;          // X-Trino-Set-Catalog
+    std::optional<std::string>          setSchema;           // X-Trino-Set-Schema
+    std::map<std::string, std::string>  setSession;          // X-Trino-Set-Session (values decoded)
+    std::vector<std::string>            clearSession;        // X-Trino-Clear-Session
+    std::map<std::string, std::string>  addedPrepare;        // X-Trino-Added-Prepare (name -> SQL, decoded)
+    std::vector<std::string>            deallocatedPrepare;  // X-Trino-Deallocated-Prepare (names, decoded)
+    std::vector<std::string>            unsupported;         // canonical names of other state headers seen
 
     /** True if the server asked for no client-state change at all. **/
     bool  empty() const;
@@ -61,14 +63,27 @@ struct SessionUpdate {
   * Header names are matched case-insensitively, and names and values are
   * trimmed of spaces, tabs and a stray CR. Lines without a ':' and
   * unrelated headers are ignored. A later set or clear of the same session
-  * property overrides an earlier one.
+  * property, or add or deallocate of the same prepared statement,
+  * overrides an earlier one.
+  *
+  * X-Trino-Added-Prepare is "name=sql[,name=sql...]" and
+  * X-Trino-Deallocated-Prepare is "name[,name...]", every part URL-encoded
+  * (so a ',' or '=' inside one is %-escaped).
   *
   * @throws ProtocolException for an X-Trino-Set-Session or
   *         X-Trino-Clear-Session header whose property name isn't valid
-  *         (see isValidSessionName()), or a malformed %-escape in a
-  *         session value.
+  *         (see isValidSessionName()), a malformed %-escape in a
+  *         session value or prepared-statement header, or a prepare
+  *         header with an empty name or (when added) no '='.
  **/
 void  applyHeader ( SessionUpdate & update, const std::string & line );
+
+
+/** The X-Trino-Prepared-Statement header value for `prepared` (name ->
+  * SQL): "name=sql,name=sql" with every name and SQL text urlEncode()d.
+  * Empty if there are none.
+ **/
+std::string  preparedStatementHeader ( const std::map<std::string, std::string> & prepared );
 
 
 /** Percent-encode `s` the way Java's URLEncoder does for the characters

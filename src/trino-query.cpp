@@ -311,6 +311,10 @@ Client::submitQuery ( const std::string & sql ) const
     for ( const auto & prop : session_ )
         hdrs.add("X-Trino-Session: " + prop.first + "=" + detail::urlEncode(prop.second));
 
+    // One comma-joined header; names and SQL are URL-encoded the same way.
+    if ( ! prepared_.empty() )
+        hdrs.add("X-Trino-Prepared-Statement: " + detail::preparedStatementHeader(prepared_));
+
     const std::string url = uri_ + "/v1/statement";
     detail::HttpResponse response;
 
@@ -414,13 +418,13 @@ Client::fetchNext ( const std::string & nextUri ) const
   * Exceptions thrown by `onPage` are passed through unchanged.
   *
   * A trailing ';' is stripped before submitting. Client-state changes the
-  * server sends in response headers (USE, SET SESSION, RESET SESSION) are
-  * collected over every page and applied only once the statement has
-  * finished successfully; nothing is applied if it fails or the handler
-  * stops early.
+  * server sends in response headers (USE, SET SESSION, RESET SESSION,
+  * PREPARE, DEALLOCATE PREPARE) are collected over every page and applied
+  * only once the statement has finished successfully; nothing is applied
+  * if it fails or the handler stops early.
   *
   * @throws ProtocolException after a successful statement whose state
-  *         change this client can't apply yet (PREPARE, START TRANSACTION,
+  *         change this client can't apply yet (START TRANSACTION,
   *         SET ROLE, ...). Supported changes from the same statement are
   *         still applied.
  **/
@@ -479,6 +483,11 @@ Client::runQuery ( const std::string & sql, const Params & params,
         session_.erase(name);
     for ( const auto & prop : update.setSession )
         session_[prop.first] = prop.second;
+
+    for ( const auto & name : update.deallocatedPrepare )
+        prepared_.erase(name);
+    for ( const auto & stmt : update.addedPrepare )
+        prepared_[stmt.first] = stmt.second;
 
     if ( ! update.unsupported.empty() )
     {

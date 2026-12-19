@@ -188,12 +188,10 @@ parseRows ( const JsonType * item, Page & page )
 }
 
 
-/** State headers that items 3 and 5 will handle. Seeing one means the
-  * statement changed client state that this client can't carry yet.
+/** State headers that item 5 will handle. Seeing one means the statement
+  * changed client state that this client can't carry yet.
  **/
 const char * const kUnsupportedStateHeaders[] = {
-    "X-Trino-Added-Prepare",
-    "X-Trino-Deallocated-Prepare",
     "X-Trino-Started-Transaction-Id",
     "X-Trino-Clear-Transaction-Id",
     "X-Trino-Set-Role",
@@ -249,6 +247,29 @@ eraseValue ( std::vector<std::string> & v, const std::string & value )
     v.erase(std::remove(v.begin(), v.end(), value), v.end());
 }
 
+
+/** Split a comma-separated header value into trimmed, non-empty parts. **/
+std::vector<std::string>
+splitList ( const std::string & value )
+{
+    std::vector<std::string> parts;
+    size_t                   start = 0;
+
+    while ( start <= value.size() )
+    {
+        size_t comma = value.find(',', start);
+        if ( comma == std::string::npos )
+            comma = value.size();
+
+        std::string part = trim(value.substr(start, comma - start));
+        if ( ! part.empty() )
+            parts.push_back(std::move(part));
+
+        start = comma + 1;
+    }
+    return parts;
+}
+
 } // anonymous namespace
 
 
@@ -290,7 +311,8 @@ bool
 SessionUpdate::empty() const
 {
     return ! setCatalog && ! setSchema && setSession.empty()
-        && clearSession.empty() && unsupported.empty();
+        && clearSession.empty() && addedPrepare.empty()
+        && deallocatedPrepare.empty() && unsupported.empty();
 }
 
 
@@ -337,6 +359,38 @@ applyHeader ( SessionUpdate & update, const std::string & line )
         update.setSession.erase(value);
         eraseValue(update.clearSession, value);
         update.clearSession.push_back(value);
+    }
+    else if ( name == "x-trino-added-prepare" )
+    {
+        // name=sql[,name=sql...]; both sides are URL-encoded, so the first
+        // '=' ends the name and ',' only separates entries.
+        for ( const auto & part : splitList(value) )
+        {
+            const size_t eq = part.find('=');
+            if ( eq == std::string::npos )
+                throw ProtocolException("Trino response: X-Trino-Added-Prepare entry without '=': '" +
+                                        part + "'");
+
+            const std::string stmt = urlDecode(trim(part.substr(0, eq)));
+            if ( stmt.empty() )
+                throw ProtocolException("Trino response: X-Trino-Added-Prepare has an empty name");
+
+            eraseValue(update.deallocatedPrepare, stmt);
+            update.addedPrepare[stmt] = urlDecode(trim(part.substr(eq + 1)));
+        }
+    }
+    else if ( name == "x-trino-deallocated-prepare" )
+    {
+        for ( const auto & part : splitList(value) )
+        {
+            const std::string stmt = urlDecode(part);
+            if ( stmt.empty() )
+                throw ProtocolException("Trino response: X-Trino-Deallocated-Prepare has an empty name");
+
+            update.addedPrepare.erase(stmt);
+            eraseValue(update.deallocatedPrepare, stmt);
+            update.deallocatedPrepare.push_back(stmt);
+        }
     }
     else
     {
@@ -410,6 +464,21 @@ urlDecode ( const std::string & s )
         }
     }
 
+    return out;
+}
+
+
+std::string
+preparedStatementHeader ( const std::map<std::string, std::string> & prepared )
+{
+    std::string out;
+
+    for ( const auto & stmt : prepared )
+    {
+        if ( ! out.empty() )
+            out += ',';
+        out += urlEncode(stmt.first) + "=" + urlEncode(stmt.second);
+    }
     return out;
 }
 

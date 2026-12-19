@@ -658,17 +658,20 @@ testApplyHeader()
     // Unsupported state headers are recorded once each, by canonical name.
     u = sessionFrom({
         "x-trino-started-transaction-id: abc",
-        "X-Trino-Added-Prepare: s1=SELECT+1",
-        "X-Trino-Added-Prepare: s2=SELECT+2",
         "X-Trino-Set-Role: hive=ROLE{admin}",
+        "X-Trino-Set-Role: system=ALL",
         "X-Trino-Set-Path: a.b",
         "X-Trino-Set-Authorization-User: bob",
         "X-Trino-Reset-Authorization-User: true",
-        "X-Trino-Deallocated-Prepare: s1",
         "X-Trino-Clear-Transaction-Id: true" });
-    CHECK(u.unsupported.size() == 8);
+    CHECK(u.unsupported.size() == 6);
     CHECK(u.unsupported[0] == "X-Trino-Started-Transaction-Id");
-    CHECK(u.unsupported[1] == "X-Trino-Added-Prepare");
+    CHECK(u.unsupported[1] == "X-Trino-Set-Role");
+    CHECK(! u.empty());
+
+    // The prepare headers are supported now, not "unsupported".
+    u = sessionFrom({ "X-Trino-Added-Prepare: s1=SELECT+1", "X-Trino-Deallocated-Prepare: s2" });
+    CHECK(u.unsupported.empty());
     CHECK(! u.empty());
 
     // Bad session headers.
@@ -680,6 +683,80 @@ testApplyHeader()
     CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Set-Session: a,b=1"));
     CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Set-Session: a b=1"));
     CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Clear-Session: a;b"));
+}
+
+
+static void
+testPrepareHeaders()
+{
+    // The exact header Trino 484 sent for
+    //   PREPARE p1 FROM SELECT ? + 1 AS r, 'q''s' AS s
+    SessionUpdate u = sessionFrom({
+        "X-Trino-Added-Prepare: p1=SELECT%0A++%28%3F+%2B+1%29+r%0A%2C+%27q%27%27s%27+s%0A%0A" });
+    CHECK(u.addedPrepare.size() == 1);
+    CHECK(u.addedPrepare["p1"] == "SELECT\n  (? + 1) r\n, 'q''s' s\n\n");
+    CHECK(u.deallocatedPrepare.empty());
+    CHECK(u.unsupported.empty());
+
+    // Comma-joined and repeated headers, encoded names, case kept, a ','
+    // and '=' inside the SQL, padding, and an empty entry.
+    u = sessionFrom({
+        "x-trino-added-prepare: a=SELECT+1 , MyStmt=SELECT+%27x%2Cy%3Dz%27,",
+        "X-Trino-Added-Prepare: we%2Cird%3Dname=SELECT+2" });
+    CHECK(u.addedPrepare.size() == 3);
+    CHECK(u.addedPrepare["a"] == "SELECT 1");
+    CHECK(u.addedPrepare["MyStmt"] == "SELECT 'x,y=z'");
+    CHECK(u.addedPrepare["we,ird=name"] == "SELECT 2");
+
+    // DEALLOCATE PREPARE, comma-joined, recorded once each.
+    u = sessionFrom({ "X-Trino-Deallocated-Prepare: p1, p%2C2", "X-Trino-Deallocated-Prepare: p1" });
+    CHECK(u.addedPrepare.empty());
+    CHECK(( u.deallocatedPrepare == std::vector<std::string>{ "p,2", "p1" } ));
+    CHECK(! u.empty());
+
+    // The later of add/deallocate for one name wins.
+    u = sessionFrom({
+        "X-Trino-Added-Prepare: p=SELECT+1",
+        "X-Trino-Deallocated-Prepare: p",
+        "X-Trino-Deallocated-Prepare: q",
+        "X-Trino-Added-Prepare: q=SELECT+2" });
+    CHECK(u.addedPrepare.size() == 1);
+    CHECK(u.addedPrepare["q"] == "SELECT 2");
+    CHECK(( u.deallocatedPrepare == std::vector<std::string>{ "p" } ));
+
+    // An empty header changes nothing.
+    u = sessionFrom({ "X-Trino-Added-Prepare:  ", "X-Trino-Deallocated-Prepare:" });
+    CHECK(u.empty());
+
+    // Malformed.
+    SessionUpdate bad;
+    CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Added-Prepare: p1"));
+    CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Added-Prepare: =SELECT+1"));
+    CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Added-Prepare: p=SELECT%G1"));
+    CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Added-Prepare: p%=SELECT+1"));
+    CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Deallocated-Prepare: p%4"));
+}
+
+
+static void
+testPreparedStatementHeader()
+{
+    using trino::detail::preparedStatementHeader;
+
+    CHECK(preparedStatementHeader({}).empty());
+    CHECK(preparedStatementHeader({ { "p1", "SELECT ? + 1" } }) == "p1=SELECT%20%3F%20%2B%201");
+
+    // Sorted by name (std::map), comma-joined; nothing can break the header.
+    const std::string h = preparedStatementHeader({
+        { "b", "SELECT 'x,y=z'\r\nX-Evil: 1" },
+        { "A,=", "SELECT 2" } });
+    CHECK(h == "A%2C%3D=SELECT%202,b=SELECT%20%27x%2Cy%3Dz%27%0D%0AX-Evil%3A%201");
+
+    // Round trip through the response-header parser.
+    SessionUpdate u = sessionFrom({ "X-Trino-Added-Prepare: " + h });
+    CHECK(u.addedPrepare.size() == 2);
+    CHECK(u.addedPrepare["A,="] == "SELECT 2");
+    CHECK(u.addedPrepare["b"] == "SELECT 'x,y=z'\r\nX-Evil: 1");
 }
 
 
@@ -1080,6 +1157,8 @@ main()
     testValueConversions();
     testHeaderLines();
     testApplyHeader();
+    testPrepareHeaders();
+    testPreparedStatementHeader();
     testUrlCoding();
     testSessionNames();
     testStripSemicolon();

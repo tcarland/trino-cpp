@@ -378,18 +378,17 @@ testSession ( Client & client, const std::string & catalog,
         std::cout << "  START TRANSACTION: ProtocolException: " << ex.what() << "\n";
     }
 
-    // PREPARE succeeds on the server and returns X-Trino-Added-Prepare,
-    // which the client can't track yet (roadmap item 3).
+    // PREPARE returns X-Trino-Added-Prepare, which the client now tracks and
+    // sends back; DEALLOCATE PREPARE removes it again.
     try {
         client.execute("PREPARE trinocpp_p FROM SELECT 1");
-        std::cout << "  PREPARE: no exception\n";
-        CHECK(false);
-    }
-    catch ( const ProtocolException & ex ) {
-        std::cout << "  PREPARE: ProtocolException: " << ex.what() << "\n";
+        CHECK(client.preparedStatements().count("trinocpp_p") == 1);
+        CHECK(client.query("EXECUTE trinocpp_p").rows.size() == 1);
+        client.execute("DEALLOCATE PREPARE trinocpp_p");
+        CHECK(client.preparedStatements().empty());
     }
     catch ( const TrinoException & ex ) {
-        std::cout << "  PREPARE: other exception: " << ex.what() << "\n";
+        std::cout << "  PREPARE: unexpected exception: " << ex.what() << "\n";
         CHECK(false);
     }
     CHECK(client.query("SELECT 1").rows.size() == 1);

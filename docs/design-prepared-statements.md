@@ -132,6 +132,8 @@ still returns `X-Trino-Set-Session`, which the client applies.
 | `PREPARE MyStmt FROM SELECT 1` | header name keeps its case: `MyStmt=...` |
 | Header value 16 KB | works |
 | Header value 64 KB | HTTP 431 (Request Header Fields Too Large) |
+| Through `Client` (step 4): `PREPARE MyStmt ...`, then `EXECUTE mystmt` | `NOT_FOUND: Prepared statement not found: mystmt`: names are case-sensitive |
+| `query("EXECUTE MyStmt USING ?", { 1 })` (an `EXECUTE` inside `EXECUTE IMMEDIATE`) | `INVALID_PARAMETER_USAGE: expected 0 but found 1`; use `sqlLiteral()` for `EXECUTE name USING` values |
 
 **Literals**
 
@@ -188,7 +190,9 @@ An empty `params` list sends the SQL unchanged, exactly like
 SQL-level `PREPARE` / `EXECUTE` / `DEALLOCATE PREPARE` are made to work
 by treating the prepare headers like the session headers from item 2. No
 new statement API; `preparedStatements()` exposes the map. Values for
-`EXECUTE name USING ...` are written with `sqlLiteral()`.
+`EXECUTE name USING ...` are written with `sqlLiteral()`: passing them as
+`params` nests the `EXECUTE` inside `EXECUTE IMMEDIATE`, which Trino
+rejects (`INVALID_PARAMETER_USAGE`, §3). Names are case-sensitive.
 
 ## 5. Internal Design
 
@@ -303,7 +307,8 @@ std::vector<std::string>            deallocatedPrepare;  // X-Trino-Deallocated-
 - `applyHeader()` parses `X-Trino-Added-Prepare: name=value[,name=value...]`.
   Splitting on `,` is safe because commas in the SQL are encoded (`%2C`).
   Names and values are `urlDecode()`d (`+` is a space, which the server
-  uses). An empty name or a bad escape throws `ProtocolException`.
+  uses). Repeated headers and empty entries are accepted. An empty name,
+  an entry without `=`, or a bad escape throws `ProtocolException`.
 - `X-Trino-Deallocated-Prepare: name[,name...]`, decoded the same way.
 - A later add or deallocate of the same name within one statement wins,
   as for session properties.
@@ -313,7 +318,8 @@ std::vector<std::string>            deallocatedPrepare;  // X-Trino-Deallocated-
 `runQuery()` with the other state changes (only after the statement
 completes successfully).
 
-`submitQuery()` sends a single comma-joined header (the verified form):
+`submitQuery()` sends a single comma-joined header (the verified form),
+built by `detail::preparedStatementHeader()` so it can be unit-tested:
 
 ```
 X-Trino-Prepared-Statement: p1=<urlEncode(sql1)>,p2=<urlEncode(sql2)>
@@ -489,9 +495,10 @@ test):
 - Wrong parameter count: `INVALID_PARAMETER_USAGE`, column -1 or 1.
 - `PREPARE` / `EXECUTE ... USING` / `DESCRIBE INPUT` / `DEALLOCATE PREPARE`;
   `EXECUTE` after deallocate fails with `NOT_FOUND`.
-- **Verify:** mixed-case names (`PREPARE MyStmt`, then `EXECUTE mystmt`).
-- **Verify:** `SET SESSION x = ?` through `execute(sql, params)` still
-  returns the `X-Trino-Set-Session` header.
+- **Verified:** mixed-case names (`PREPARE MyStmt`, then `EXECUTE mystmt`)
+  fail with `NOT_FOUND`; names are case-sensitive (§3).
+- **Verified:** `SET SESSION x = ?` through `execute(sql, params)` still
+  returns the `X-Trino-Set-Session` header (§3).
 - `quoteIdentifier()` on a table name with a space and a `"`.
 
 **Hygiene:** warning-free with `-Wall -Wextra`; unit and integration tests

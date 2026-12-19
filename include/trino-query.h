@@ -312,6 +312,13 @@ public:
     void  setSessionProperty   ( const std::string & name, const std::string & value );
     void  resetSessionProperty ( const std::string & name );
 
+    /** Named prepared statements (name -> SQL) sent with every statement
+      * (X-Trino-Prepared-Statement). Updated by successful PREPARE and
+      * DEALLOCATE PREPARE statements. The SQL is the server's own
+      * reformatted text.
+     **/
+    const std::map<std::string, std::string> &  preparedStatements() const { return prepared_; }
+
 private:
     
     std::string uri_;
@@ -321,6 +328,7 @@ private:
     std::string password_;
 
     std::map<std::string, std::string>  session_;
+    std::map<std::string, std::string>  prepared_;
 
     // Called once per response page with the raw body and the parsed page.
     // Return false to stop paging.
