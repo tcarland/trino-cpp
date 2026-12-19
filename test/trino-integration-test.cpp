@@ -214,9 +214,11 @@ testExecute ( Client & client, const std::string & t )
         er = client.execute("CREATE TABLE " + t + " (id bigint, name varchar)");
     }
     catch ( const QueryException & ex ) {
-        // Storage problems are the server's, not ours: report and skip the
-        // write tests rather than fail everything after them.
-        std::cout << "  SKIPPED write tests: cannot create a scratch table in "
+        // Count one failure and skip the remaining write tests, which all
+        // depend on the scratch table.
+        ++g_checks;
+        ++g_failures;
+        std::cerr << "  FAILED write tests: cannot create a scratch table in "
                   << t.substr(0, t.rfind('.')) << ": " << ex.errorName() << ": "
                   << ex.message() << "\n"
                   << "  (set TRINO_CATALOG / TRINO_SCHEMA to a writable schema)\n";
