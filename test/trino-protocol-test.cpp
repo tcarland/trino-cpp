@@ -750,6 +750,72 @@ static_assert(! std::is_constructible_v<Param, const void *>);
 static_assert(! std::is_constructible_v<Param, long double>);     // ambiguous
 
 
+// Overload set of Client::query / execute (design §5.5): which call shapes
+// compile against the real Client. SFINAE turns an ambiguous or invalid
+// call into `false`. Which overload is chosen is checked by the
+// integration test.
+using trino::Client;
+
+#define CALL_COMPILES(Name, call)                                             \
+    template <typename C, typename = void>                                    \
+    struct Name : std::false_type {};                                         \
+    template <typename C>                                                     \
+    struct Name<C, std::void_t<decltype(std::declval<C &>().call)>>           \
+        : std::true_type {}
+
+namespace overloads {
+
+using Row_     = trino::Row;
+using Columns_ = std::vector<Column>;
+inline auto handler = [] ( const Columns_ &, const Row_ & ) { return true; };
+inline std::string           str;
+inline Params                params;
+inline std::optional<int>    maybe;
+
+CALL_COMPILES(Mixed,          query("", { 42, "x", str }));
+CALL_COMPILES(NullOnly,       query("", { nullptr }));
+CALL_COMPILES(NulloptOnly,    query("", { std::nullopt }));
+CALL_COMPILES(IntOnly,        query("", { 42 }));
+CALL_COMPILES(StrOnly,        query("", { str }));
+CALL_COMPILES(OptOnly,        query("", { maybe }));
+CALL_COMPILES(Empty,          query("", {}));
+CALL_COMPILES(Handler,        query("", handler));
+CALL_COMPILES(Vec,            query("", params));
+CALL_COMPILES(VecHandler,     query("", params, handler));
+CALL_COMPILES(ListHandler,    query("", { nullptr, 1 }, handler));
+CALL_COMPILES(ExecList,       execute("", { 1, nullptr, 1.5 }));
+CALL_COMPILES(ExecNull,       execute("", { nullptr }));
+CALL_COMPILES(ExecEmpty,      execute("", {}));
+CALL_COMPILES(ExecVec,        execute("", params));
+CALL_COMPILES(CharParam,      query("", { 'c' }));
+CALL_COMPILES(PtrParam,       query("", { static_cast<const int *>(nullptr) }));
+CALL_COMPILES(ExecHandler,    execute("", params, handler));
+
+static_assert(Mixed<Client>::value);
+static_assert(NullOnly<Client>::value);
+static_assert(NulloptOnly<Client>::value);
+static_assert(IntOnly<Client>::value);
+static_assert(StrOnly<Client>::value);
+static_assert(OptOnly<Client>::value);
+static_assert(Empty<Client>::value);
+static_assert(Handler<Client>::value);
+static_assert(Vec<Client>::value);
+static_assert(VecHandler<Client>::value);
+static_assert(ListHandler<Client>::value);
+static_assert(ExecList<Client>::value);
+static_assert(ExecNull<Client>::value);
+static_assert(ExecEmpty<Client>::value);
+static_assert(ExecVec<Client>::value);
+static_assert(! CharParam<Client>::value);      // a char is not a number
+static_assert(! PtrParam<Client>::value);       // a pointer is not a bool
+static_assert(! ExecHandler<Client>::value);    // execute() has no row handler
+
+static_assert(std::is_same_v<decltype(std::declval<Client &>().execute("", { 1 })),
+                             trino::ExecuteResult>);
+
+} // namespace overloads
+
+
 static void
 testParamScalars()
 {

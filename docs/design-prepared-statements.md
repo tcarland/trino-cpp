@@ -114,6 +114,11 @@ checked on the same server:
 | `EXECUTE IMMEDIATE 'SELECT 1,\n ?'\nUSING DATE '2026-13-45'` | `INVALID_LITERAL` 3:7: line 3 is the `USING` line |
 | `EXECUTE IMMEDIATE 'SELECT ?, ?'\nUSING 1` | `INVALID_PARAMETER_USAGE` 1:20 (maps to 1:1) |
 
+Through `Client` (step 3): `query("SELECT 1,\n 'q''s', ? FROMM x", { 1 })`
+reports 2:18 (correct for the caller's text), a bad `DATE` parameter
+reports -1 / -1, and `execute("SET SESSION query_max_run_time = ?", { "1h" })`
+still returns `X-Trino-Set-Session`, which the client applies.
+
 **Named prepared statements**
 
 | Step | Observed |
@@ -270,13 +275,16 @@ last line could collide with a shifted statement position. A column below
 the line rule get a unit test from the §3 data and an integration test,
 so a future Trino change is caught.
 
-`runQuery()` gains an optional "wrapped statement" context. When a
-`QueryException` comes back for a wrapped statement, it is rethrown as
-`remapImmediateError(ex, sql)`: mapped `line()` / `column()`, and a
+`runQuery()` takes the `params`. When they are non-empty it sends
+`wrapExecuteImmediate(sql, params)`, and a `QueryException` raised while
+parsing a server page is rethrown as `remapImmediateError(ex, sql)`:
+mapped `line()` / `column()`, and a
 leading `line L:C: ` in `message()` (only when it matches the reported
 position) rewritten to the mapped position. If mapping returns nullopt,
 line and column become -1 and the message is left as Trino sent it.
 `errorName`, `errorCode`, `errorType` and `queryId` are unchanged.
+Exceptions thrown by a `RowHandler` (which may come from another query)
+pass through unchanged.
 
 `stripTrailingSemicolon()` runs on the caller's SQL before wrapping
 (a `;` inside the quoted statement is a Trino syntax error), and
@@ -462,9 +470,10 @@ must be trusted, and a new overload
 - `applyHeader()`: the exact `X-Trino-Added-Prepare` value from §3 (decodes
   to the server's multi-line SQL), comma-joined adds, deallocate, add then
   deallocate in one statement, bad escape, empty name.
-- Overload set: the mock's cases from §5.5 compiled into the unit test
-  (each call checked to reach the intended overload); `{ 'c' }` checked by
-  hand, since it must not compile.
+- Overload set: each §5.5 call shape checked at compile time against the
+  real `Client` (SFINAE detection, `static_assert`), including
+  `{ 'c' }`, a pointer, and `execute(sql, params, handler)` *not*
+  compiling. Which overload runs is covered by the integration test.
 
 **Integration** (`test/trino-integration-test.cpp`, extends the opt-in
 test):

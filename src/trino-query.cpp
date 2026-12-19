@@ -408,6 +408,11 @@ Client::fetchNext ( const std::string & nextUri ) const
 /** Submit the SQL and follow nextUri until the last page or until the
   * handler returns false. Throws QueryException on a Trino query error.
   *
+  * With `params`, the statement is sent as EXECUTE IMMEDIATE ... USING
+  * (detail::wrapExecuteImmediate), and a QueryException from the server
+  * has its position mapped back to `sql` (detail::remapImmediateError).
+  * Exceptions thrown by `onPage` are passed through unchanged.
+  *
   * A trailing ';' is stripped before submitting. Client-state changes the
   * server sends in response headers (USE, SET SESSION, RESET SESSION) are
   * collected over every page and applied only once the statement has
@@ -420,17 +425,29 @@ Client::fetchNext ( const std::string & nextUri ) const
   *         still applied.
  **/
 void
-Client::runQuery ( const std::string & sql, bool withRows,
-                   const PageHandler & onPage )
+Client::runQuery ( const std::string & sql, const Params & params,
+                   bool withRows, const PageHandler & onPage )
 {
+    const bool wrapped = ! params.empty();
+
     detail::SessionUpdate update;
-    detail::HttpResponse  response = submitQuery(detail::stripTrailingSemicolon(sql));
+    detail::HttpResponse  response = submitQuery(wrapped
+                                                 ? detail::wrapExecuteImmediate(sql, params)
+                                                 : detail::stripTrailingSemicolon(sql));
     std::string           queryId;
 
     while ( true )
     {
+        detail::Page page;
+
         // Throws QueryException if the page reports a failed query.
-        detail::Page page = detail::parsePage(response.body, withRows);
+        try {
+            page = detail::parsePage(response.body, withRows);
+        } catch ( const QueryException & ex ) {
+            if ( wrapped )
+                throw detail::remapImmediateError(ex, sql);
+            throw;
+        }
 
         if ( ! page.queryId.empty() )
             queryId = page.queryId;
@@ -493,13 +510,7 @@ Client::runQuery ( const std::string & sql, bool withRows,
 QueryResult
 Client::query ( const std::string & sql )
 {
-    QueryResult result;
-
-    runQuery(sql, true, [&result] ( const std::string &, detail::Page & page ) {
-        return detail::applyPage(result, page, nullptr);
-    });
-
-    return result;
+    return query(sql, Params{});
 }
 
 
@@ -518,13 +529,79 @@ Client::query ( const std::string & sql )
 QueryResult
 Client::query ( const std::string & sql, const RowHandler & handler )
 {
+    return query(sql, Params{}, handler);
+}
+
+
+/**
+  * Run a statement with values bound to its '?' parameters, and collect
+  * the full result in memory.
+  *
+  * Sent as  EXECUTE IMMEDIATE '<sql>' USING <literals>  (Trino 418 or
+  * later), so Trino finds the placeholders and values are never spliced
+  * into the SQL text. Parameters may stand for values only, not for
+  * table or column names (use quoteIdentifier() for those). An empty
+  * `params` sends `sql` unchanged, exactly like query(sql).
+  *
+  *   client.query("SELECT * FROM users WHERE id = ? AND region = ?",
+  *                { 42, region });
+  *
+  * Error positions (QueryException::line() / column() and the "line L:C:"
+  * message prefix) refer to `sql`. An error in a parameter value itself
+  * has no position in `sql`, so line and column are -1.
+  *
+  * @throws QueryException    if Trino reports that the query failed, e.g.
+  *                           INVALID_PARAMETER_USAGE for a wrong number
+  *                           of parameters.
+  * @throws ProtocolException if a response can't be understood.
+  * @throws TrinoException    on transport or HTTP failure.
+ **/
+QueryResult
+Client::query ( const std::string & sql, const Params & params )
+{
     QueryResult result;
 
-    runQuery(sql, true, [&result, &handler] ( const std::string &, detail::Page & page ) {
+    runQuery(sql, params, true, [&result] ( const std::string &, detail::Page & page ) {
+        return detail::applyPage(result, page, nullptr);
+    });
+
+    return result;
+}
+
+
+/** Same as query(sql, params). Needed so a braced list such as
+  * { nullptr } binds as parameters rather than as a RowHandler.
+ **/
+QueryResult
+Client::query ( const std::string & sql, std::initializer_list<Param> params )
+{
+    return query(sql, Params(params));
+}
+
+
+/**
+  * Run a statement with bound parameters (see query(sql, params)) and
+  * stream rows to a callback (see query(sql, handler)).
+ **/
+QueryResult
+Client::query ( const std::string & sql, const Params & params,
+                const RowHandler  & handler )
+{
+    QueryResult result;
+
+    runQuery(sql, params, true, [&result, &handler] ( const std::string &, detail::Page & page ) {
         return detail::applyPage(result, page, &handler);
     });
 
     return result;
+}
+
+
+QueryResult
+Client::query ( const std::string & sql, std::initializer_list<Param> params,
+                const RowHandler  & handler )
+{
+    return query(sql, Params(params), handler);
 }
 
 
@@ -551,14 +628,38 @@ Client::query ( const std::string & sql, const RowHandler & handler )
 ExecuteResult
 Client::execute ( const std::string & sql )
 {
+    return execute(sql, Params{});
+}
+
+
+/**
+  * Run a statement that doesn't return rows, with values bound to its '?'
+  * parameters (see query(sql, params) for how they are sent):
+  *
+  *   client.execute("INSERT INTO t (id, name, d) VALUES (?, ?, ?)",
+  *                  { 7, "O'Brien", trino::Param::date("2026-01-02") });
+  *
+  * @return  Same as execute(sql).
+  * @throws  Same as execute(sql).
+ **/
+ExecuteResult
+Client::execute ( const std::string & sql, const Params & params )
+{
     QueryResult meta;
 
-    runQuery(sql, false, [&meta] ( const std::string &, detail::Page & page ) {
+    runQuery(sql, params, false, [&meta] ( const std::string &, detail::Page & page ) {
         detail::applyPage(meta, page, nullptr);
         return true;
     });
 
     return ExecuteResult{ meta.queryId, meta.updateType, meta.updateCount };
+}
+
+
+ExecuteResult
+Client::execute ( const std::string & sql, std::initializer_list<Param> params )
+{
+    return execute(sql, Params(params));
 }
 
 
@@ -602,7 +703,7 @@ Client::select ( const std::string & sql )
     std::string output    = "[";
     bool        firstPage = true;
 
-    runQuery(sql, false, [&output, &firstPage] ( const std::string & body, detail::Page & ) {
+    runQuery(sql, Params{}, false, [&output, &firstPage] ( const std::string & body, detail::Page & ) {
         if ( ! firstPage )
             output += ',';
         output   += body;

@@ -284,7 +284,16 @@ public:
     QueryResult query     ( const std::string & sql );
     QueryResult query     ( const std::string & sql, const RowHandler & handler );
 
+    QueryResult query     ( const std::string & sql, const Params & params );
+    QueryResult query     ( const std::string & sql, std::initializer_list<Param> params );
+    QueryResult query     ( const std::string & sql, const Params & params,
+                            const RowHandler  & handler );
+    QueryResult query     ( const std::string & sql, std::initializer_list<Param> params,
+                            const RowHandler  & handler );
+
     ExecuteResult  execute ( const std::string & sql );
+    ExecuteResult  execute ( const std::string & sql, const Params & params );
+    ExecuteResult  execute ( const std::string & sql, std::initializer_list<Param> params );
 
     std::string selectAll ( const std::string& table,
                             std::optional<int> limit = std::nullopt );
@@ -318,8 +327,8 @@ private:
     using PageHandler = std::function<bool ( const std::string & body,
                                              detail::Page      & page )>;
 
-    void runQuery ( const std::string & sql, bool withRows,
-                    const PageHandler & onPage );
+    void runQuery ( const std::string & sql, const Params & params,
+                    bool withRows, const PageHandler & onPage );
 
     detail::HttpResponse  submitQuery ( const std::string & sql ) const;
     detail::HttpResponse  fetchNext   ( const std::string & nextUri ) const;
