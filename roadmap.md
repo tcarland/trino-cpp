@@ -12,18 +12,20 @@ implementation.
 
 | API | Behavior |
 |---|---|
-| `Client::Version` | Static library version string (`"0.4.0"`, hand-synced with `CMakeLists.txt`). |
+| `Client::Version` | Static library version string (`"0.5.0"`, hand-synced with `CMakeLists.txt`). |
 | `query(sql)` | Runs a statement and returns a parsed `QueryResult` (columns, rows of `Value`, update type/count). |
 | `query(sql, handler)` | Same, but streams rows to a `RowHandler` instead of holding them in memory. |
 | `execute(sql)` | Runs a DML/DDL statement to completion and returns an `ExecuteResult` (queryId, update type, optional count). |
-| `selectAll(table, limit)` | Builds `SELECT * FROM <table> [LIMIT n]` and calls `select()`. |
+| `query(sql, params [, handler])`, `execute(sql, params)` | Bind `?` parameters (`trino::Param`) via `EXECUTE IMMEDIATE` (Trino 418+). |
+| `sqlLiteral()`, `quoteIdentifier()` | Escaping helpers for values and identifiers. |
+| `selectAll(table, limit)` | Builds `SELECT * FROM <table> [LIMIT n]` and calls `select()`. `table` must be trusted; the name-parts overload quotes each part. |
 | `select(sql)` | Returns all raw response pages joined into one JSON array string (renamed from `Select()`). |
-| `catalog()`, `schema()`, `sessionProperties()` | Current session state, updated by `USE` / `SET SESSION` / `RESET SESSION`. |
+| `catalog()`, `schema()`, `sessionProperties()`, `preparedStatements()` | Current session state, updated by `USE` / `SET SESSION` / `RESET SESSION` / `PREPARE` / `DEALLOCATE PREPARE`. |
 | `setSessionProperty()`, `resetSessionProperty()` | Change session properties without running SQL. |
 
 All methods throw `QueryException` when Trino reports a query error,
-strip a trailing `;`, and apply `USE` / `SET SESSION` / `RESET SESSION`.
-Other state-changing statements (`PREPARE`, transactions, `SET ROLE`, ...)
+strip a trailing `;`, and apply `USE`, session and prepared-statement
+changes. Other state-changing statements (transactions, `SET ROLE`, ...)
 throw `ProtocolException`.
 
 Transport details:
@@ -33,8 +35,7 @@ Transport details:
 - Basic auth is used when a password is provided.
 - Response headers are captured, and session properties are sent as `X-Trino-Session`.
 
-Not supported yet: parameter binding and prepared statements, bulk
-writes, transactions, cancellation, and timeouts.
+Not supported yet: bulk writes, transactions, cancellation, and timeouts.
 
 ---
 
@@ -106,8 +107,7 @@ item also depends on parsing responses.
 instead of a result set. Bulk insert (item 4) builds on this. `QueryResult`
 already captures `updateType` and `updateCount` (item 1).
 
-**Status: implemented and verified** for 0.4.0 (branch `tca040`, not yet
-tagged). The integration checklist
+**Status: implemented and verified** in 0.4.0 / 0.4.1 (tagged `v0.4.1`). The integration checklist
 ([design §7](docs/design-execute.md#7-testing)) passed against Trino 484
 using the opt-in `test/trino-integration-test.cpp`, which also covered
 item 1's real-server run. Findings are in design §8 step 6.
@@ -122,14 +122,16 @@ and 5 will implement.
 
 **Goal:** safe, reusable parameterized queries.
 
-**Status: design accepted** (target 0.5.0); implementation starts on a new
-branch. **Design doc:**
+**Status: implemented and verified** in 0.5.0 (branch `tca050`, not yet
+tagged). **Design doc:**
 [`design-prepared-statements.md`](docs/design-prepared-statements.md).
 Probing Trino 484 changed the plan: `query(sql, params)` binds `?`
 parameters with a single `EXECUTE IMMEDIATE ... USING` request (Trino 418
 and later), so the server finds the placeholders and no client state is
 needed. The prepared-statement headers below are still implemented, so
-SQL-level `PREPARE` / `EXECUTE` work.
+SQL-level `PREPARE` / `EXECUTE` work. The integration checklist
+([design §7](docs/design-prepared-statements.md#7-testing)) passed against
+Trino 484 (172/172 checks, also under ASan/UBSan).
 
 - Support `PREPARE name FROM ...` and `EXECUTE name USING ...`.
 - Track prepared statements client-side and send them on each request via
@@ -175,6 +177,10 @@ approach for millions of rows: write files to object storage, then run
   creating one per request.
 - **Transactions (optional, lower priority):** via
   `X-Trino-Transaction-Id`. Support depends on the connector.
+- **Datetime precision:** send `X-Trino-Client-Capabilities:
+  PARAMETRIC_DATETIME` so `time` / `timestamp` results keep their full
+  precision instead of being rounded to milliseconds (found in item 3's
+  integration run). This changes result text for existing callers.
 
 ---
 
@@ -196,6 +202,11 @@ These are outside the roadmap but worth fixing along the way:
 - ~~**Downstream link failure.**~~ Fixed in tcmake (`DEPENDS TCAJSON
   LIBCURL` on the `trinocpp` registration) and tcamake (`NEED_TRINOCPP`
   links `-ltrino-query -ltcajson -lcurl` and uses `include/trinoquery`).
+- ~~**Command-line `make` fails after a failed configure.**~~ Fixed:
+  `tcmake_build.sh` re-configures when the build directory has no
+  generated build system, and no longer uses `TCMAKE_PROJECT` (the
+  workspace root) as the source directory. `CMakeLists.txt` falls back to
+  a built sibling `../tcajson` when it isn't installed.
 - **Hand-synced version:** `Client::Version` is hard-coded and must be kept
   in sync with `project(... VERSION ...)` in `CMakeLists.txt`. Consider
   generating it from CMake.

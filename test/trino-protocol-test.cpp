@@ -1,7 +1,8 @@
-/*  Unit tests for Trino response parsing (src/trino-protocol.h) and the
- *  public Value / QueryResult / QueryException types. No server needed:
- *  every case feeds recorded response bodies through the same code the
- *  Client uses.
+/*  Unit tests for Trino response parsing (src/trino-protocol.h), the
+ *  public Value / QueryResult / QueryException types, and parameter
+ *  literals / identifier quoting (Param, sqlLiteral, quoteIdentifier). No
+ *  server needed: every response case feeds recorded bodies through the
+ *  same code the Client uses.
  */
 #include "trino-protocol.h"
 #include "trino-query.h"
@@ -10,26 +11,37 @@
 #include <cstdint>
 #include <iostream>
 #include <limits>
+#include <optional>
+#include <stdexcept>
 #include <string>
+#include <string_view>
+#include <type_traits>
 #include <vector>
 
 using trino::Column;
+using trino::Param;
+using trino::Params;
 using trino::ProtocolException;
 using trino::QueryException;
 using trino::QueryResult;
 using trino::Row;
 using trino::Value;
 using trino::ValueError;
+using trino::quoteIdentifier;
+using trino::sqlLiteral;
 using trino::detail::Page;
 using trino::detail::SessionUpdate;
 using trino::detail::applyHeader;
 using trino::detail::applyPage;
 using trino::detail::collectHeaderLine;
 using trino::detail::isValidSessionName;
+using trino::detail::mapImmediateLocation;
 using trino::detail::parsePage;
+using trino::detail::remapImmediateError;
 using trino::detail::stripTrailingSemicolon;
 using trino::detail::urlDecode;
 using trino::detail::urlEncode;
+using trino::detail::wrapExecuteImmediate;
 
 static int  g_checks   = 0;
 static int  g_failures = 0;
@@ -646,17 +658,20 @@ testApplyHeader()
     // Unsupported state headers are recorded once each, by canonical name.
     u = sessionFrom({
         "x-trino-started-transaction-id: abc",
-        "X-Trino-Added-Prepare: s1=SELECT+1",
-        "X-Trino-Added-Prepare: s2=SELECT+2",
         "X-Trino-Set-Role: hive=ROLE{admin}",
+        "X-Trino-Set-Role: system=ALL",
         "X-Trino-Set-Path: a.b",
         "X-Trino-Set-Authorization-User: bob",
         "X-Trino-Reset-Authorization-User: true",
-        "X-Trino-Deallocated-Prepare: s1",
         "X-Trino-Clear-Transaction-Id: true" });
-    CHECK(u.unsupported.size() == 8);
+    CHECK(u.unsupported.size() == 6);
     CHECK(u.unsupported[0] == "X-Trino-Started-Transaction-Id");
-    CHECK(u.unsupported[1] == "X-Trino-Added-Prepare");
+    CHECK(u.unsupported[1] == "X-Trino-Set-Role");
+    CHECK(! u.empty());
+
+    // The prepare headers are supported now, not "unsupported".
+    u = sessionFrom({ "X-Trino-Added-Prepare: s1=SELECT+1", "X-Trino-Deallocated-Prepare: s2" });
+    CHECK(u.unsupported.empty());
     CHECK(! u.empty());
 
     // Bad session headers.
@@ -668,6 +683,80 @@ testApplyHeader()
     CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Set-Session: a,b=1"));
     CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Set-Session: a b=1"));
     CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Clear-Session: a;b"));
+}
+
+
+static void
+testPrepareHeaders()
+{
+    // The exact header Trino 484 sent for
+    //   PREPARE p1 FROM SELECT ? + 1 AS r, 'q''s' AS s
+    SessionUpdate u = sessionFrom({
+        "X-Trino-Added-Prepare: p1=SELECT%0A++%28%3F+%2B+1%29+r%0A%2C+%27q%27%27s%27+s%0A%0A" });
+    CHECK(u.addedPrepare.size() == 1);
+    CHECK(u.addedPrepare["p1"] == "SELECT\n  (? + 1) r\n, 'q''s' s\n\n");
+    CHECK(u.deallocatedPrepare.empty());
+    CHECK(u.unsupported.empty());
+
+    // Comma-joined and repeated headers, encoded names, case kept, a ','
+    // and '=' inside the SQL, padding, and an empty entry.
+    u = sessionFrom({
+        "x-trino-added-prepare: a=SELECT+1 , MyStmt=SELECT+%27x%2Cy%3Dz%27,",
+        "X-Trino-Added-Prepare: we%2Cird%3Dname=SELECT+2" });
+    CHECK(u.addedPrepare.size() == 3);
+    CHECK(u.addedPrepare["a"] == "SELECT 1");
+    CHECK(u.addedPrepare["MyStmt"] == "SELECT 'x,y=z'");
+    CHECK(u.addedPrepare["we,ird=name"] == "SELECT 2");
+
+    // DEALLOCATE PREPARE, comma-joined, recorded once each.
+    u = sessionFrom({ "X-Trino-Deallocated-Prepare: p1, p%2C2", "X-Trino-Deallocated-Prepare: p1" });
+    CHECK(u.addedPrepare.empty());
+    CHECK(( u.deallocatedPrepare == std::vector<std::string>{ "p,2", "p1" } ));
+    CHECK(! u.empty());
+
+    // The later of add/deallocate for one name wins.
+    u = sessionFrom({
+        "X-Trino-Added-Prepare: p=SELECT+1",
+        "X-Trino-Deallocated-Prepare: p",
+        "X-Trino-Deallocated-Prepare: q",
+        "X-Trino-Added-Prepare: q=SELECT+2" });
+    CHECK(u.addedPrepare.size() == 1);
+    CHECK(u.addedPrepare["q"] == "SELECT 2");
+    CHECK(( u.deallocatedPrepare == std::vector<std::string>{ "p" } ));
+
+    // An empty header changes nothing.
+    u = sessionFrom({ "X-Trino-Added-Prepare:  ", "X-Trino-Deallocated-Prepare:" });
+    CHECK(u.empty());
+
+    // Malformed.
+    SessionUpdate bad;
+    CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Added-Prepare: p1"));
+    CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Added-Prepare: =SELECT+1"));
+    CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Added-Prepare: p=SELECT%G1"));
+    CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Added-Prepare: p%=SELECT+1"));
+    CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Deallocated-Prepare: p%4"));
+}
+
+
+static void
+testPreparedStatementHeader()
+{
+    using trino::detail::preparedStatementHeader;
+
+    CHECK(preparedStatementHeader({}).empty());
+    CHECK(preparedStatementHeader({ { "p1", "SELECT ? + 1" } }) == "p1=SELECT%20%3F%20%2B%201");
+
+    // Sorted by name (std::map), comma-joined; nothing can break the header.
+    const std::string h = preparedStatementHeader({
+        { "b", "SELECT 'x,y=z'\r\nX-Evil: 1" },
+        { "A,=", "SELECT 2" } });
+    CHECK(h == "A%2C%3D=SELECT%202,b=SELECT%20%27x%2Cy%3Dz%27%0D%0AX-Evil%3A%201");
+
+    // Round trip through the response-header parser.
+    SessionUpdate u = sessionFrom({ "X-Trino-Added-Prepare: " + h });
+    CHECK(u.addedPrepare.size() == 2);
+    CHECK(u.addedPrepare["A,="] == "SELECT 2");
+    CHECK(u.addedPrepare["b"] == "SELECT 'x,y=z'\r\nX-Evil: 1");
 }
 
 
@@ -727,6 +816,340 @@ testUrlCoding()
 }
 
 
+// Overload set: what may and may not become a Param.
+static_assert(std::is_constructible_v<Param, int8_t>);
+static_assert(std::is_constructible_v<Param, uint8_t>);
+static_assert(std::is_constructible_v<Param, char *>);
+static_assert(std::is_constructible_v<Param, std::optional<std::string>>);
+static_assert(! std::is_constructible_v<Param, char>);            // not a number
+static_assert(! std::is_constructible_v<Param, const int *>);     // not a bool
+static_assert(! std::is_constructible_v<Param, const void *>);
+static_assert(! std::is_constructible_v<Param, long double>);     // ambiguous
+
+
+// Overload set of Client::query / execute (design §5.5): which call shapes
+// compile against the real Client. SFINAE turns an ambiguous or invalid
+// call into `false`. Which overload is chosen is checked by the
+// integration test.
+using trino::Client;
+
+#define CALL_COMPILES(Name, call)                                             \
+    template <typename C, typename = void>                                    \
+    struct Name : std::false_type {};                                         \
+    template <typename C>                                                     \
+    struct Name<C, std::void_t<decltype(std::declval<C &>().call)>>           \
+        : std::true_type {}
+
+namespace overloads {
+
+using Row_     = trino::Row;
+using Columns_ = std::vector<Column>;
+inline auto handler = [] ( const Columns_ &, const Row_ & ) { return true; };
+inline std::string           str;
+inline Params                params;
+inline std::optional<int>    maybe;
+
+CALL_COMPILES(Mixed,          query("", { 42, "x", str }));
+CALL_COMPILES(NullOnly,       query("", { nullptr }));
+CALL_COMPILES(NulloptOnly,    query("", { std::nullopt }));
+CALL_COMPILES(IntOnly,        query("", { 42 }));
+CALL_COMPILES(StrOnly,        query("", { str }));
+CALL_COMPILES(OptOnly,        query("", { maybe }));
+CALL_COMPILES(Empty,          query("", {}));
+CALL_COMPILES(Handler,        query("", handler));
+CALL_COMPILES(Vec,            query("", params));
+CALL_COMPILES(VecHandler,     query("", params, handler));
+CALL_COMPILES(ListHandler,    query("", { nullptr, 1 }, handler));
+CALL_COMPILES(ExecList,       execute("", { 1, nullptr, 1.5 }));
+CALL_COMPILES(ExecNull,       execute("", { nullptr }));
+CALL_COMPILES(ExecEmpty,      execute("", {}));
+CALL_COMPILES(ExecVec,        execute("", params));
+CALL_COMPILES(CharParam,      query("", { 'c' }));
+CALL_COMPILES(PtrParam,       query("", { static_cast<const int *>(nullptr) }));
+CALL_COMPILES(ExecHandler,    execute("", params, handler));
+CALL_COMPILES(SelLiteral,     selectAll("hive.web.t"));
+CALL_COMPILES(SelString,      selectAll(str, 10));
+CALL_COMPILES(SelTwo,         selectAll({ "web", "t" }));
+CALL_COMPILES(SelThree,       selectAll({ "hive", "web", str }, 10));
+CALL_COMPILES(SelOne,         selectAll({ "t" }));
+CALL_COMPILES(SelVec,         selectAll(std::vector<std::string>{ "t" }, std::nullopt));
+
+static_assert(Mixed<Client>::value);
+static_assert(NullOnly<Client>::value);
+static_assert(NulloptOnly<Client>::value);
+static_assert(IntOnly<Client>::value);
+static_assert(StrOnly<Client>::value);
+static_assert(OptOnly<Client>::value);
+static_assert(Empty<Client>::value);
+static_assert(Handler<Client>::value);
+static_assert(Vec<Client>::value);
+static_assert(VecHandler<Client>::value);
+static_assert(ListHandler<Client>::value);
+static_assert(ExecList<Client>::value);
+static_assert(ExecNull<Client>::value);
+static_assert(ExecEmpty<Client>::value);
+static_assert(ExecVec<Client>::value);
+static_assert(! CharParam<Client>::value);      // a char is not a number
+static_assert(! PtrParam<Client>::value);       // a pointer is not a bool
+static_assert(! ExecHandler<Client>::value);    // execute() has no row handler
+static_assert(SelLiteral<Client>::value);
+static_assert(SelString<Client>::value);
+static_assert(SelTwo<Client>::value);           // not the std::string iterator-pair ctor
+static_assert(SelThree<Client>::value);
+static_assert(SelOne<Client>::value);
+static_assert(SelVec<Client>::value);
+
+static_assert(std::is_same_v<decltype(std::declval<Client &>().execute("", { 1 })),
+                             trino::ExecuteResult>);
+
+} // namespace overloads
+
+
+static void
+testParamScalars()
+{
+    std::optional<int>  noInt;
+    const char        * nullStr = nullptr;
+
+    CHECK(Param(nullptr).literal() == "NULL");
+    CHECK(Param(std::nullopt).literal() == "NULL");
+    CHECK(Param(noInt).literal() == "NULL");
+    CHECK(Param(nullStr).literal() == "NULL");
+    CHECK(Param(std::optional<int>(7)).literal() == "7");
+    CHECK(Param(std::optional<std::string>("o'k")).literal() == "'o''k'");
+
+    CHECK(Param(true).literal() == "true");
+    CHECK(Param(false).literal() == "false");
+
+    CHECK(Param(0).literal() == "0");
+    CHECK(Param(-1).literal() == "-1");
+    CHECK(Param(static_cast<int8_t>(-5)).literal() == "-5");
+    CHECK(Param(static_cast<uint8_t>(200)).literal() == "200");
+    CHECK(Param(static_cast<short>(-300)).literal() == "-300");
+    CHECK(Param(3000000000u).literal() == "3000000000");
+    CHECK(Param(std::numeric_limits<int64_t>::min()).literal() == "-9223372036854775808");
+    CHECK(Param(std::numeric_limits<int64_t>::max()).literal() == "9223372036854775807");
+    CHECK(Param(static_cast<uint64_t>(std::numeric_limits<int64_t>::max())).literal()
+          == "9223372036854775807");
+    CHECK_THROWS(std::out_of_range,
+                 Param(static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1));
+    CHECK_THROWS(std::out_of_range, Param(std::numeric_limits<uint64_t>::max()));
+
+    const double inf = std::numeric_limits<double>::infinity();
+    CHECK(Param(1.5).literal() == "DOUBLE '1.5'");
+    CHECK(Param(0.1).literal() == "DOUBLE '0.1'");
+    CHECK(Param(1e20).literal() == "DOUBLE '1e+20'");
+    CHECK(Param(-0.0).literal() == "DOUBLE '-0'");
+    CHECK(Param(std::numeric_limits<double>::denorm_min()).literal() == "DOUBLE '5e-324'");
+    CHECK(Param(std::numeric_limits<double>::max()).literal()
+          == "DOUBLE '1.7976931348623157e+308'");
+    CHECK(Param(std::nan("")).literal() == "DOUBLE 'NaN'");
+    CHECK(Param(inf).literal() == "DOUBLE 'Infinity'");
+    CHECK(Param(-inf).literal() == "DOUBLE '-Infinity'");
+
+    CHECK(Param(1.5f).literal() == "REAL '1.5'");
+    CHECK(Param(0.1f).literal() == "REAL '0.1'");
+    CHECK(Param(std::numeric_limits<float>::quiet_NaN()).literal() == "REAL 'NaN'");
+    CHECK(Param(-std::numeric_limits<float>::infinity()).literal() == "REAL '-Infinity'");
+}
+
+
+static void
+testParamStrings()
+{
+    CHECK(Param("").literal() == "''");
+    CHECK(Param("it's").literal() == "'it''s'");
+    CHECK(Param("''").literal() == "''''''");
+    CHECK(Param("'; DROP TABLE t; --").literal() == "'''; DROP TABLE t; --'");
+    CHECK(Param(std::string("a\\b\nc")).literal() == "'a\\b\nc'");     // no escapes
+    CHECK(Param(std::string("a\0b", 3)).literal() == std::string("'a\0b'", 5));
+    CHECK(Param(std::string_view("x'y")).literal() == "'x''y'");
+
+    char buf[] = "mutable";
+    CHECK(Param(buf).literal() == "'mutable'");
+
+    // Valid UTF-8: 2-, 3- and 4-byte sequences, and the range limits.
+    CHECK(Param("h\xC3\xA9 \xE2\x98\x83 \xF0\x9F\x98\x80").literal()
+          == "'h\xC3\xA9 \xE2\x98\x83 \xF0\x9F\x98\x80'");
+    CHECK(Param("\xED\x9F\xBF").literal() == "'\xED\x9F\xBF'");            // U+D7FF
+    CHECK(Param("\xEE\x80\x80").literal() == "'\xEE\x80\x80'");            // U+E000
+    CHECK(Param("\xF4\x8F\xBF\xBF").literal() == "'\xF4\x8F\xBF\xBF'");    // U+10FFFF
+
+    // Invalid UTF-8.
+    CHECK_THROWS(std::invalid_argument, Param("\x80"));                  // lone continuation
+    CHECK_THROWS(std::invalid_argument, Param("a\xC3"));                 // truncated
+    CHECK_THROWS(std::invalid_argument, Param("\xE2\x98"));              // truncated
+    CHECK_THROWS(std::invalid_argument, Param("\xC3\x41"));              // bad continuation
+    CHECK_THROWS(std::invalid_argument, Param("\xC0\xAF"));              // overlong '/'
+    CHECK_THROWS(std::invalid_argument, Param("\xE0\x80\xAF"));          // overlong
+    CHECK_THROWS(std::invalid_argument, Param("\xF0\x80\x80\xAF"));      // overlong
+    CHECK_THROWS(std::invalid_argument, Param("\xED\xA0\x80"));          // surrogate
+    CHECK_THROWS(std::invalid_argument, Param("\xF4\x90\x80\x80"));      // above U+10FFFF
+    CHECK_THROWS(std::invalid_argument, Param("\xFF"));
+    CHECK_THROWS(std::invalid_argument, Param(std::string("ok\xFE")));
+    CHECK_THROWS(std::invalid_argument, Param(std::string_view("\xC1\xBF")));
+}
+
+
+static void
+testParamFactories()
+{
+    CHECK(Param::decimal("-12.34").literal() == "DECIMAL '-12.34'");
+    CHECK(Param::date("2026-01-02").literal() == "DATE '2026-01-02'");
+    CHECK(Param::time("01:02:03.5").literal() == "TIME '01:02:03.5'");
+    CHECK(Param::timestamp("2026-01-02 03:04:05.123 UTC").literal()
+          == "TIMESTAMP '2026-01-02 03:04:05.123 UTC'");
+    CHECK(Param::decimal("1'2").literal() == "DECIMAL '1''2'");     // Trino rejects it, safely
+    CHECK_THROWS(std::invalid_argument, Param::date("\xC3"));
+
+    CHECK(Param::varbinary("").literal() == "X''");
+    CHECK(Param::varbinary(std::string_view("\x00\xFF\x1a'", 4)).literal() == "X'00FF1A27'");
+
+    CHECK(Param::typed("uuid", "12151fd2-7586-11e9-8f9e-2a86e4085a59").literal()
+          == "UUID '12151fd2-7586-11e9-8f9e-2a86e4085a59'");
+    CHECK(Param::typed("IpAddress", "10.0.0.1").literal() == "IPADDRESS '10.0.0.1'");
+    CHECK(Param::typed("t_2", "a'b").literal() == "T_2 'a''b'");
+
+    for ( const char * bad : { "", "1abc", "_x", "double precision", "varchar(3)",
+                               "a;", "a--", "a/*", "a'", "a\"", "x\n", "caf\xC3\xA9" } )
+    {
+        CHECK_THROWS(std::invalid_argument, Param::typed(bad, "v"));
+    }
+    CHECK_THROWS(std::invalid_argument, Param::typed(std::string_view("a\0b", 3), "v"));
+    CHECK_THROWS(std::invalid_argument, Param::typed("json", "\xFF"));
+
+    // sqlLiteral() and a braced Params list.
+    CHECK(sqlLiteral(Param("x")) == "'x'");
+    CHECK(sqlLiteral(42) == "42");
+
+    std::string s = "s";
+    Params ps = { 42, "a", s, nullptr, std::nullopt, 1.5, true, Param::date("2026-01-02") };
+    std::vector<std::string> lits;
+    for ( const auto & p : ps )
+        lits.push_back(p.literal());
+    CHECK(( lits == std::vector<std::string>{ "42", "'a'", "'s'", "NULL", "NULL",
+                                              "DOUBLE '1.5'", "true", "DATE '2026-01-02'" } ));
+}
+
+
+static void
+testQuoteIdentifier()
+{
+    CHECK(quoteIdentifier("t") == "\"t\"");
+    CHECK(quoteIdentifier("we\"ird col") == "\"we\"\"ird col\"");
+    CHECK(quoteIdentifier("a.b") == "\"a.b\"");                   // one name, not two
+    CHECK(quoteIdentifier("\"") == "\"\"\"\"");
+    CHECK(quoteIdentifier("MixedCase") == "\"MixedCase\"");
+    CHECK_THROWS(std::invalid_argument, quoteIdentifier(""));
+    CHECK_THROWS(std::invalid_argument, quoteIdentifier(std::string("a\0b", 3)));
+
+    std::string table = "orders";
+    CHECK(quoteIdentifier({ "hive", "web", table }) == "\"hive\".\"web\".\"orders\"");
+    CHECK(quoteIdentifier({ "web", "t" }) == "\"web\".\"t\"");
+    CHECK(quoteIdentifier({ "t" }) == "\"t\"");
+    CHECK(quoteIdentifier(std::vector<std::string>{ "a\"b", "c.d" }) == "\"a\"\"b\".\"c.d\"");
+    CHECK_THROWS(std::invalid_argument, quoteIdentifier(std::vector<std::string>{}));
+    CHECK_THROWS(std::invalid_argument, quoteIdentifier({ "hive", "" }));
+}
+
+
+static void
+testWrapExecuteImmediate()
+{
+    CHECK(wrapExecuteImmediate("SELECT ? AS a, ? AS b", { 1, "x" })
+          == "EXECUTE IMMEDIATE 'SELECT ? AS a, ? AS b'\nUSING 1, 'x'");
+    CHECK(wrapExecuteImmediate("SELECT 'a''b', ?", { "it's" })
+          == "EXECUTE IMMEDIATE 'SELECT ''a''''b'', ?'\nUSING 'it''s'");
+    CHECK(wrapExecuteImmediate("SELECT ?;  \n", { nullptr })
+          == "EXECUTE IMMEDIATE 'SELECT ?'\nUSING NULL");
+    CHECK(wrapExecuteImmediate("SELECT 1,\n ?", { Param::date("2026-01-02") })
+          == "EXECUTE IMMEDIATE 'SELECT 1,\n ?'\nUSING DATE '2026-01-02'");
+    CHECK(wrapExecuteImmediate("SELECT 1", {}) == "EXECUTE IMMEDIATE 'SELECT 1'");
+    CHECK(wrapExecuteImmediate("", {}) == "EXECUTE IMMEDIATE ''");
+
+    // A value is never inside the quoted statement, so it isn't escaped twice.
+    CHECK(wrapExecuteImmediate("SELECT ?", { "'" }) == "EXECUTE IMMEDIATE 'SELECT ?'\nUSING ''''");
+}
+
+
+static void
+testMapImmediateLocation()
+{
+    using Pos = std::optional<std::pair<int, int>>;
+    auto at   = [] ( int l, int c ) { return Pos(std::make_pair(l, c)); };
+
+    // Positions observed on Trino 484 (design-prepared-statements.md §3):
+    // statement, reported for the wrapped text, plain position.
+    CHECK(mapImmediateLocation("SELECT 'a''b', 'c' FROMM x", 1, 45) == at(1, 26));
+    CHECK(mapImmediateLocation("SELECT 1,\n 'q', 'r' FROMM x", 2, 36) == at(2, 17));
+    CHECK(mapImmediateLocation("SELECT 1\n\n   FROMM x", 3, 29) == at(3, 10));
+    CHECK(mapImmediateLocation("SELECT 'h\xC3\xA9\xE2\x98\x83', 'x' FROMM y", 1, 44) == at(1, 25));
+    CHECK(mapImmediateLocation("SELECT '\xF0\x9F\x98\x80', 'x' FROMM y", 1, 42) == at(1, 23));
+    CHECK(mapImmediateLocation("SELECT * FROM nosuch_t WHERE 'it''s' = ?", 1, 34) == at(1, 15));
+    CHECK(mapImmediateLocation("SELECT ?, ?", 1, 20) == at(1, 1));      // wrong parameter count
+    CHECK(mapImmediateLocation("SELECT 1,\n ? FROMM x", 2, 29) == at(2, 10));
+
+    // The USING line (an error in a parameter literal) has no position in sql.
+    CHECK(mapImmediateLocation("SELECT 1,\n ?", 3, 7) == std::nullopt);
+    CHECK(mapImmediateLocation("SELECT ?", 2, 7) == std::nullopt);
+    CHECK(mapImmediateLocation("SELECT ?\n;\n", 2, 1) == std::nullopt);   // ';' line is stripped
+
+    // Out of range or not reported.
+    CHECK(mapImmediateLocation("SELECT ?", 1, 19) == std::nullopt);
+    CHECK(mapImmediateLocation("SELECT ?", 0, 25) == std::nullopt);
+    CHECK(mapImmediateLocation("SELECT ?", -1, -1) == std::nullopt);
+}
+
+
+static void
+testRemapImmediateError()
+{
+    // Statement error: position and message prefix both mapped.
+    const std::string sql1 = "SELECT 1,\n ? FROMM x";
+    QueryException    e1("line 2:29: mismatched input 'FROMM'. Expecting: <EOF>",
+                         "q1", "SYNTAX_ERROR", 1, "USER_ERROR", 2, 29);
+    QueryException    m1 = remapImmediateError(e1, sql1);
+    CHECK(m1.line() == 2);
+    CHECK(m1.column() == 10);
+    CHECK(m1.message() == "line 2:10: mismatched input 'FROMM'. Expecting: <EOF>");
+    CHECK(m1.queryId() == "q1");
+    CHECK(m1.errorName() == "SYNTAX_ERROR");
+    CHECK(m1.errorCode() == 1);
+    CHECK(m1.errorType() == "USER_ERROR");
+    CHECK(std::string(m1.what()).find("line 2:10") != std::string::npos);
+    CHECK(std::string(m1.what()).find("2:29") == std::string::npos);
+
+    // Parameter literal error (USING line): no position, message kept.
+    QueryException e2("line 3:7: '2026-13-45' is not a valid DATE literal",
+                      "q2", "INVALID_LITERAL", 2, "USER_ERROR", 3, 7);
+    QueryException m2 = remapImmediateError(e2, "SELECT 1,\n ?");
+    CHECK(m2.line() == -1);
+    CHECK(m2.column() == -1);
+    CHECK(m2.message() == e2.message());
+    CHECK(m2.errorName() == "INVALID_LITERAL");
+
+    // No prefix in the message: only the position changes.
+    QueryException e3("Incorrect number of parameters: expected 2 but found 1",
+                      "q3", "INVALID_PARAMETER_USAGE", 3, "USER_ERROR", 1, 20);
+    QueryException m3 = remapImmediateError(e3, "SELECT ?, ?");
+    CHECK(m3.line() == 1);
+    CHECK(m3.column() == 1);
+    CHECK(m3.message() == e3.message());
+
+    // A prefix that doesn't match the reported position is left alone.
+    QueryException e4("line 1:5: something", "q4", "X", 4, "USER_ERROR", 1, 25);
+    QueryException m4 = remapImmediateError(e4, "SELECT 1");
+    CHECK(m4.column() == 6);
+    CHECK(m4.message() == "line 1:5: something");
+
+    // No position at all.
+    QueryException e5("line 1:20: x", "q5", "X", 5, "USER_ERROR");
+    QueryException m5 = remapImmediateError(e5, "SELECT 1");
+    CHECK(m5.line() == -1);
+    CHECK(m5.message() == "line 1:20: x");
+}
+
+
 // ----------------------------------------------------------------------
 
 int
@@ -746,9 +1169,18 @@ main()
     testValueConversions();
     testHeaderLines();
     testApplyHeader();
+    testPrepareHeaders();
+    testPreparedStatementHeader();
     testUrlCoding();
     testSessionNames();
     testStripSemicolon();
+    testParamScalars();
+    testParamStrings();
+    testParamFactories();
+    testQuoteIdentifier();
+    testWrapExecuteImmediate();
+    testMapImmediateLocation();
+    testRemapImmediateError();
 
     std::cout << (g_checks - g_failures) << "/" << g_checks << " checks passed\n";
     return g_failures == 0 ? 0 : 1;

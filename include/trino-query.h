@@ -1,11 +1,16 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace trino {
@@ -145,7 +150,105 @@ using RowHandler = std::function<bool ( const std::vector<Column> & columns,
 namespace detail {
 struct Page;
 struct HttpResponse;
+
+/** Integral types accepted by Param: not bool, not character types. **/
+template <typename T>
+struct IsIntegerParam
+    : std::bool_constant<std::is_integral_v<T>
+                         && ! std::is_same_v<T, bool>
+                         && ! std::is_same_v<T, char>
+                         && ! std::is_same_v<T, wchar_t>
+                         && ! std::is_same_v<T, char16_t>
+                         && ! std::is_same_v<T, char32_t>> {};
 }
+
+
+// ── Parameters ────────────────────────────────────────────────────────────────
+
+/** A value bound to a '?' parameter, rendered as a Trino SQL literal when
+  * it is constructed:
+  *
+  *   nullptr, std::nullopt, empty optional   NULL
+  *   bool                                    true / false
+  *   integers (not char types)               digits; Trino picks integer or bigint
+  *   double / float                          DOUBLE '...' / REAL '...' (NaN, Infinity too)
+  *   strings                                 '...' with ' doubled
+  *   decimal(), date(), time(), timestamp()  DECIMAL '...', DATE '...', ...
+  *   varbinary()                             X'<hex>'
+  *   typed(type, text)                       TYPE '...'
+  *
+  * Invalid input throws where the Param is created:
+  *   std::out_of_range     unsigned value above INT64_MAX
+  *   std::invalid_argument string that isn't valid UTF-8, or a bad
+  *                         typed() type name
+  *
+  * The text given to decimal(), date() etc. is not checked here; Trino
+  * reports a bad value (e.g. INVALID_LITERAL).
+ **/
+class Param {
+public:
+    Param ( std::nullptr_t );
+    Param ( std::nullopt_t );
+    Param ( bool v );
+    Param ( double v );
+    Param ( float v );
+    Param ( const char * v );               // nullptr -> NULL
+    Param ( const std::string & v );
+    Param ( std::string_view v );
+
+    template <typename T,
+              std::enable_if_t<detail::IsIntegerParam<T>::value, int> = 0>
+    Param ( T v )
+        : literal_(std::is_signed_v<T> ? SignedLiteral(static_cast<long long>(v))
+                                       : UnsignedLiteral(static_cast<unsigned long long>(v)))
+    {}
+
+    template <typename T>
+    Param ( const std::optional<T> & v )
+        : literal_(v ? Param(*v).literal_ : std::string("NULL"))
+    {}
+
+    // Other pointers would silently convert to bool.
+    template <typename T,
+              std::enable_if_t<! std::is_same_v<std::remove_cv_t<T>, char>, int> = 0>
+    Param ( T * ) = delete;
+
+    static Param  decimal   ( std::string_view text );
+    static Param  date      ( std::string_view text );
+    static Param  time      ( std::string_view text );
+    static Param  timestamp ( std::string_view text );
+    static Param  varbinary ( std::string_view bytes );
+    static Param  typed     ( std::string_view type, std::string_view text );
+
+    /** The SQL literal, e.g. 'it''s' or DOUBLE 'NaN'. **/
+    const std::string &  literal() const { return literal_; }
+
+private:
+    struct Raw {};
+    Param ( Raw, std::string literal ) : literal_(std::move(literal)) {}
+
+    static std::string  SignedLiteral   ( long long v );
+    static std::string  UnsignedLiteral ( unsigned long long v );
+
+    std::string  literal_;
+};
+
+using Params = std::vector<Param>;
+
+
+/** The SQL literal for `p`; the same as p.literal(). **/
+std::string  sqlLiteral ( const Param & p );
+
+/** Quote an identifier: we"ird -> "we""ird". A list gives a qualified
+  * name: { "hive", "web", "t" } -> "hive"."web"."t". A dot inside one
+  * name is part of that name. Quoting is for safety only: most connectors
+  * still treat names case-insensitively.
+  * @throws std::invalid_argument for an empty name, a name containing a
+  *         NUL byte, or an empty list.
+ **/
+std::string  quoteIdentifier ( const std::string & name );
+std::string  quoteIdentifier ( const std::vector<std::string> & parts );
+std::string  quoteIdentifier ( std::initializer_list<std::string> parts );
 
 
 // ── Client ────────────────────────────────────────────────────────────────────
@@ -181,9 +284,25 @@ public:
     QueryResult query     ( const std::string & sql );
     QueryResult query     ( const std::string & sql, const RowHandler & handler );
 
-    ExecuteResult  execute ( const std::string & sql );
+    QueryResult query     ( const std::string & sql, const Params & params );
+    QueryResult query     ( const std::string & sql, std::initializer_list<Param> params );
+    QueryResult query     ( const std::string & sql, const Params & params,
+                            const RowHandler  & handler );
+    QueryResult query     ( const std::string & sql, std::initializer_list<Param> params,
+                            const RowHandler  & handler );
 
+    ExecuteResult  execute ( const std::string & sql );
+    ExecuteResult  execute ( const std::string & sql, const Params & params );
+    ExecuteResult  execute ( const std::string & sql, std::initializer_list<Param> params );
+
+    /** `table` is inserted into the SQL unquoted, so it must be trusted;
+      * use the name-parts overloads for names that come from input.
+     **/
     std::string selectAll ( const std::string& table,
+                            std::optional<int> limit = std::nullopt );
+    std::string selectAll ( const std::vector<std::string> & nameParts,
+                            std::optional<int> limit = std::nullopt );
+    std::string selectAll ( std::initializer_list<std::string> nameParts,
                             std::optional<int> limit = std::nullopt );
 
     std::string select    ( const std::string& sql );
@@ -200,6 +319,13 @@ public:
     void  setSessionProperty   ( const std::string & name, const std::string & value );
     void  resetSessionProperty ( const std::string & name );
 
+    /** Named prepared statements (name -> SQL) sent with every statement
+      * (X-Trino-Prepared-Statement). Updated by successful PREPARE and
+      * DEALLOCATE PREPARE statements. The SQL is the server's own
+      * reformatted text.
+     **/
+    const std::map<std::string, std::string> &  preparedStatements() const { return prepared_; }
+
 private:
     
     std::string uri_;
@@ -209,14 +335,15 @@ private:
     std::string password_;
 
     std::map<std::string, std::string>  session_;
+    std::map<std::string, std::string>  prepared_;
 
     // Called once per response page with the raw body and the parsed page.
     // Return false to stop paging.
     using PageHandler = std::function<bool ( const std::string & body,
                                              detail::Page      & page )>;
 
-    void runQuery ( const std::string & sql, bool withRows,
-                    const PageHandler & onPage );
+    void runQuery ( const std::string & sql, const Params & params,
+                    bool withRows, const PageHandler & onPage );
 
     detail::HttpResponse  submitQuery ( const std::string & sql ) const;
     detail::HttpResponse  fetchNext   ( const std::string & nextUri ) const;

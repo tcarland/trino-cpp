@@ -45,11 +45,13 @@ void  collectHeaderLine ( std::vector<std::string> & headers,
   * accumulated over every page of one statement.
  **/
 struct SessionUpdate {
-    std::optional<std::string>          setCatalog;      // X-Trino-Set-Catalog
-    std::optional<std::string>          setSchema;       // X-Trino-Set-Schema
-    std::map<std::string, std::string>  setSession;      // X-Trino-Set-Session (values decoded)
-    std::vector<std::string>            clearSession;    // X-Trino-Clear-Session
-    std::vector<std::string>            unsupported;     // canonical names of other state headers seen
+    std::optional<std::string>          setCatalog;          // X-Trino-Set-Catalog
+    std::optional<std::string>          setSchema;           // X-Trino-Set-Schema
+    std::map<std::string, std::string>  setSession;          // X-Trino-Set-Session (values decoded)
+    std::vector<std::string>            clearSession;        // X-Trino-Clear-Session
+    std::map<std::string, std::string>  addedPrepare;        // X-Trino-Added-Prepare (name -> SQL, decoded)
+    std::vector<std::string>            deallocatedPrepare;  // X-Trino-Deallocated-Prepare (names, decoded)
+    std::vector<std::string>            unsupported;         // canonical names of other state headers seen
 
     /** True if the server asked for no client-state change at all. **/
     bool  empty() const;
@@ -61,14 +63,27 @@ struct SessionUpdate {
   * Header names are matched case-insensitively, and names and values are
   * trimmed of spaces, tabs and a stray CR. Lines without a ':' and
   * unrelated headers are ignored. A later set or clear of the same session
-  * property overrides an earlier one.
+  * property, or add or deallocate of the same prepared statement,
+  * overrides an earlier one.
+  *
+  * X-Trino-Added-Prepare is "name=sql[,name=sql...]" and
+  * X-Trino-Deallocated-Prepare is "name[,name...]", every part URL-encoded
+  * (so a ',' or '=' inside one is %-escaped).
   *
   * @throws ProtocolException for an X-Trino-Set-Session or
   *         X-Trino-Clear-Session header whose property name isn't valid
-  *         (see isValidSessionName()), or a malformed %-escape in a
-  *         session value.
+  *         (see isValidSessionName()), a malformed %-escape in a
+  *         session value or prepared-statement header, or a prepare
+  *         header with an empty name or (when added) no '='.
  **/
 void  applyHeader ( SessionUpdate & update, const std::string & line );
+
+
+/** The X-Trino-Prepared-Statement header value for `prepared` (name ->
+  * SQL): "name=sql,name=sql" with every name and SQL text urlEncode()d.
+  * Empty if there are none.
+ **/
+std::string  preparedStatementHeader ( const std::map<std::string, std::string> & prepared );
 
 
 /** Percent-encode `s` the way Java's URLEncoder does for the characters
@@ -94,6 +109,43 @@ std::string  stripTrailingSemicolon ( const std::string & sql );
   * [A-Za-z0-9_.] (catalog properties are "catalog.property").
  **/
 bool  isValidSessionName ( const std::string & name );
+
+
+// ── EXECUTE IMMEDIATE (parameter binding) ──────────────────────────────────────
+
+/** The statement Client sends for query(sql, params):
+  *
+  *   EXECUTE IMMEDIATE '<sql, trailing ; stripped, ' doubled>'
+  *   USING <lit1>, <lit2>, ...
+  *
+  * USING is on its own line so error positions can be mapped back (see
+  * mapImmediateLocation()). It is omitted when `params` is empty.
+ **/
+std::string  wrapExecuteImmediate ( const std::string        & sql,
+                                    const std::vector<Param> & params );
+
+
+/** Map an error position reported for wrapExecuteImmediate(sql, ...) back
+  * to `sql`. With `n` lines in sql (after stripTrailingSemicolon(); lines
+  * end at '\n'):
+  *   - lines 1..n are the statement: same line, column - 19 (the length
+  *     of "EXECUTE IMMEDIATE '"; Trino shifts every line by that much);
+  *   - anything else (the USING line, or a position that maps before
+  *     column 1) has no position in sql: nullopt.
+  * @return  { line, column }, 1-based.
+ **/
+std::optional<std::pair<int, int>>
+mapImmediateLocation ( const std::string & sql, int line, int column );
+
+
+/** `ex`, raised by wrapExecuteImmediate(sql, ...), with its position
+  * mapped by mapImmediateLocation(). A leading "line L:C: " in message()
+  * that matches the reported position is rewritten too. If the position
+  * doesn't map, line and column become -1 and the message is kept as
+  * Trino sent it. All other fields are unchanged.
+ **/
+QueryException  remapImmediateError ( const QueryException & ex,
+                                      const std::string    & sql );
 
 /** One parsed response page from /v1/statement or a nextUri. **/
 struct Page {

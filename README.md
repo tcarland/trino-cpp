@@ -16,21 +16,24 @@ embedding Trino queries in a C++ application.
 | C++ compiler | GCC 9 / Clang 9 / MSVC 2019+ | |
 | CMake | 3.14+ | |
 | libcurl | any recent | `libcurl-dev` (Debian/Ubuntu) or `libcurl-devel` (RHEL/Fedora) |
-| tcajson | 2.8.0+ | Installed under `$TCMAKE_PREFIX` (`include/tcajson/`, `lib/`) |
+| tcajson | 2.8.0+ | Installed under `$TCMAKE_PREFIX` (`include/tcajson/`, `lib/`), or a built sibling checkout `../tcajson` |
 | tcmake | | Expected at `../tcmake` (or set `TCMAKE_HOME`) |
+| Trino server | 418+ for parameters | Query parameters use `EXECUTE IMMEDIATE`; everything else works with older servers |
 
 `CMakeLists.txt` looks for `tcajson/JSON.h` and `libtcajson` under
-`TCMAKE_PREFIX` (CMake cache variable or environment variable) and fails at
-configure time if tcajson is missing or older than 2.8.0. tcajson 2.8.0 is
-required for lossless `BIGINT` handling. The `ghcr.io/tcarland/tcalibcore`
-container image already provides it under `/usr`.
+`TCMAKE_PREFIX` (CMake cache variable or environment variable), then in the
+system paths, then in a built sibling source checkout (`../tcajson`, after
+`make arlib` there). Configure fails if tcajson is missing or older than
+2.8.0. tcajson 2.8.0 is required for lossless `BIGINT` handling. The
+`ghcr.io/tcarland/tcalibcore` container image already provides it under
+`/usr`.
 
 ---
 
 ## Build
 
 ```bash
-export TCMAKE_PREFIX=/usr/local     # where tcajson is installed
+export TCMAKE_PREFIX=/usr/local     # where tcajson is installed (optional with ../tcajson)
 
 # use the tcmake wrapper
 make            # configure and build
@@ -45,8 +48,9 @@ cmake --build build --parallel
 
 The integration test (`trino-integration-test`) runs against a live
 coordinator and is skipped unless `TRINO_URI` is set. It creates and drops
-scratch tables named `trinocpp_it_*` in `TRINO_CATALOG`.`TRINO_SCHEMA`
-(default `iceberg.default`), which must be writable:
+scratch tables named `trinocpp_it_*` (and one mixed-case
+`TrinoCpp_It_*_Mixed`) in `TRINO_CATALOG`.`TRINO_SCHEMA` (default
+`iceberg.default`), which must be writable:
 
 ```bash
 export TRINO_URI=https://trino.example.com:443
@@ -168,6 +172,7 @@ sequenceDiagram
 | `X-Trino-Catalog` | Current catalog (constructor value, updated by `USE`) |
 | `X-Trino-Schema` | Current schema (constructor value, updated by `USE`) |
 | `X-Trino-Session` | One per session property, `name=value` with the value URL-encoded |
+| `X-Trino-Prepared-Statement` | Named prepared statements, `name=sql` URL-encoded and comma-joined (only sent when there are any) |
 | `Content-Type: text/plain` | Marks the POST body as a raw SQL string |
 | `Accept: application/json` | Requests JSON responses |
 
@@ -182,7 +187,8 @@ finishes successfully:
 |---|---|---|
 | `X-Trino-Set-Catalog`, `X-Trino-Set-Schema` | `USE` | Updates `catalog()` / `schema()` |
 | `X-Trino-Set-Session`, `X-Trino-Clear-Session` | `SET SESSION`, `RESET SESSION` | Updates `sessionProperties()` |
-| `X-Trino-Added-Prepare`, `X-Trino-Set-Role`, ... | `PREPARE`, `SET ROLE`, ... | Not supported yet: throws `ProtocolException` |
+| `X-Trino-Added-Prepare`, `X-Trino-Deallocated-Prepare` | `PREPARE`, `DEALLOCATE PREPARE` | Updates `preparedStatements()`, sent back as `X-Trino-Prepared-Statement` |
+| `X-Trino-Set-Role`, `X-Trino-Set-Path`, ... | `SET ROLE`, `SET PATH`, ... | Not supported yet: throws `ProtocolException` |
 
 ### Response fields used
 
@@ -211,6 +217,7 @@ trino-cpp/
 │   ├── trino-query.cpp        # REST transport, paging, public API implementation
 │   ├── trino-protocol.h       # Internal: page and header parsing (not installed)
 │   ├── trino-protocol.cpp     # Internal: tcajson-based parser, session headers, URL coding
+│   ├── trino-param.cpp        # Param literals, sqlLiteral(), quoteIdentifier()
 │   └── main.cpp               # trinoquery CLI / table printer
 └── test/
     ├── trino-protocol-test.cpp     # Unit tests on recorded responses (make test)
@@ -310,15 +317,88 @@ if ( r.updateCount )
 `updateCount` is optional and never defaults to 0. DDL never reports a
 count, and some connectors don't report one for `DELETE` / `UPDATE`.
 
+#### Parameters
+
+Pass values for `?` placeholders instead of building SQL by string
+concatenation. `query()` (with or without a `RowHandler`) and `execute()`
+accept a `trino::Params` vector or a braced list:
+
+```cpp
+trino::QueryResult r = client.query(
+    "SELECT orderkey FROM orders WHERE custkey = ? AND orderstatus = ? LIMIT ?",
+    { custkey, status, 10 });
+
+client.execute("INSERT INTO t (id, name, born) VALUES (?, ?, ?)",
+    { 42, name, trino::Param::date("1990-04-01") });
+
+std::optional<std::string> note;      // empty -> NULL
+client.execute("UPDATE t SET note = ? WHERE id = ?", { note, 42 });
+```
+
+The statement is sent as one `EXECUTE IMMEDIATE '<sql>' USING <values>`
+request (Trino 418 or later), so Trino's own parser finds the placeholders
+and a value can never become SQL: `name = ?` with `x' OR '1'='1` matches
+only that exact string. Parameters are values only; table and column names
+can't be bound (use `quoteIdentifier()` below). An empty list sends the SQL
+unchanged.
+
+Each value is rendered as a Trino literal when the `Param` is created:
+
+| `trino::Param` from | Literal |
+|---|---|
+| `nullptr`, `std::nullopt`, empty `std::optional<T>` | `NULL` |
+| `bool` | `true` / `false` |
+| integer types (not `char`) | digits; Trino types it `integer` or `bigint` by magnitude |
+| `double` / `float` | `DOUBLE '...'` / `REAL '...'` (exact round trip; `NaN`, `Infinity`, `-Infinity`) |
+| `const char *`, `std::string`, `std::string_view` | `'...'` with `'` doubled; NUL, `\` and newlines kept as-is |
+| `Param::decimal("12.34")` | `DECIMAL '12.34'` |
+| `Param::date("2026-01-02")` | `DATE '2026-01-02'` |
+| `Param::time("01:02:03.5")` | `TIME '01:02:03.5'` |
+| `Param::timestamp("2026-01-02 03:04:05 UTC")` | `TIMESTAMP '...'` (include a zone for `WITH TIME ZONE`) |
+| `Param::varbinary(bytes)` | `X'<hex>'` |
+| `Param::typed("uuid", "...")` | `UUID '...'` (type name must be `[A-Za-z][A-Za-z0-9_]*`) |
+
+Invalid input throws where the `Param` is created: `std::out_of_range` for
+an unsigned value above `INT64_MAX`, and `std::invalid_argument` for a
+string that isn't valid UTF-8 or a bad `typed()` type name. Other pointer
+types don't compile (they would silently become `bool`). The text given to
+`decimal()`, `date()` etc. is checked by Trino, e.g. `INVALID_LITERAL`.
+
+Error positions refer to your SQL, not the `EXECUTE IMMEDIATE` wrapper:
+`ex.line()` / `ex.column()` and the `line L:C:` prefix in `ex.message()`
+are the same as for the statement without parameters. An error in a
+parameter value (e.g. `Param::date("2026-13-45")`) has no position in your
+SQL and reports -1 / -1. A wrong parameter count fails with
+`INVALID_PARAMETER_USAGE` at 1:1.
+
+`time` and `timestamp` results are returned rounded to milliseconds
+(the client doesn't announce Trino's `PARAMETRIC_DATETIME` capability yet),
+whether the value was bound or written as a literal.
+
+**Escaping helpers.** For SQL you assemble yourself:
+
+```cpp
+trino::sqlLiteral("it's");                      // 'it''s'
+trino::sqlLiteral(trino::Param::date("2026-01-02")); // DATE '2026-01-02'
+trino::quoteIdentifier("we\"ird");                // "we""ird"
+trino::quoteIdentifier({ "hive", "web", table }); // "hive"."web"."<table>"
+```
+
+`quoteIdentifier()` throws `std::invalid_argument` for an empty name, a
+name containing NUL, or an empty list. Quoting is for safety only: most
+connectors still match names case-insensitively.
+
 #### Session state
 
 Every method (`query()`, `execute()`, `select()`) applies `USE`,
-`SET SESSION` and `RESET SESSION` to the client once the statement
-succeeds, and sends the state with later statements:
+`SET SESSION`, `RESET SESSION`, `PREPARE` and `DEALLOCATE PREPARE` to the
+client once the statement succeeds, and sends the state with later
+statements:
 
 ```cpp
 client.execute("USE tpch.tiny");
 client.execute("SET SESSION query_max_run_time = '10m'");
+client.execute("SET SESSION query_max_run_time = ?", { timeout });  // same, bound
 
 client.catalog();             // "tpch"
 client.schema();              // "tiny"
@@ -331,8 +411,8 @@ client.resetSessionProperty("query_max_run_time");
 ```
 
 Statements that need client state this library doesn't carry yet
-(`PREPARE`, `DEALLOCATE PREPARE`, `SET ROLE`, `SET PATH`,
-`SET SESSION AUTHORIZATION`) throw `trino::ProtocolException` after they
+(`SET ROLE`, `SET PATH`, `SET SESSION AUTHORIZATION`) throw
+`trino::ProtocolException` after they
 complete, rather than appearing to succeed while having no effect. Any
 `USE` or session change returned by the same statement is still applied.
 
@@ -343,6 +423,36 @@ one. Each statement runs in its own auto-commit transaction.
 
 A single trailing `;` (plus surrounding whitespace) is stripped from every
 statement before it is sent, since Trino rejects it.
+
+#### Prepared statements
+
+SQL-level `PREPARE`, `EXECUTE ... USING`, `DESCRIBE INPUT` and
+`DEALLOCATE PREPARE` work. The client keeps each prepared statement (as
+reformatted by the server) and sends it back with every later request,
+since Trino keeps no state between requests:
+
+```cpp
+client.execute("PREPARE by_cust FROM SELECT * FROM orders WHERE custkey = ?");
+client.preparedStatements();      // { "by_cust": "SELECT ..." }
+
+trino::QueryResult r = client.query("EXECUTE by_cust USING " + trino::sqlLiteral(custkey));
+
+client.execute("DEALLOCATE PREPARE by_cust");
+```
+
+- Write `EXECUTE name USING` values with `sqlLiteral()`. Passing them as
+  parameters (`query("EXECUTE by_cust USING ?", { custkey })`) nests the
+  `EXECUTE` inside `EXECUTE IMMEDIATE`, which Trino rejects with
+  `INVALID_PARAMETER_USAGE`.
+- Names are case-sensitive: after `PREPARE MyStmt`, `EXECUTE mystmt` fails
+  with `NOT_FOUND`.
+- All prepared statements travel in one request header. On Trino 484 a
+  16 KB header worked and 64 KB failed with HTTP 431 (Request Header
+  Fields Too Large, thrown as `trino::TrinoException`), so deallocate
+  statements you no longer need.
+- Trino gains nothing from preparing: the text is re-parsed on every
+  `EXECUTE`. For one-off values, `query(sql, params)` is simpler and needs
+  no client state.
 
 #### Exceptions
 
@@ -358,3 +468,11 @@ statement before it is sent, since Trino rejects it.
 `selectAll(table, limit)` and `select(sql)` are still available. They
 return every response page joined into one JSON array string, and now
 throw `QueryException` when the query fails.
+
+`selectAll(table, limit)` puts `table` into the SQL unquoted, so only pass
+trusted names. For names from user input, pass the parts instead; each is
+quoted with `trino::quoteIdentifier()`:
+
+```cpp
+std::string json = client.selectAll({ "hive", "web", tableName }, 100);
+```
