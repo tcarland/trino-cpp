@@ -1,6 +1,6 @@
 # Design: Structured Results and Query Error Detection
 
-Roadmap item 1 ([`roadmap.md`](roadmap.md)).
+Roadmap item 1 ([`roadmap.md`](../roadmap.md)).
 
 | | |
 |---|---|

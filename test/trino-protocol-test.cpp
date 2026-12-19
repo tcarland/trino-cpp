@@ -21,8 +21,15 @@ using trino::Row;
 using trino::Value;
 using trino::ValueError;
 using trino::detail::Page;
+using trino::detail::SessionUpdate;
+using trino::detail::applyHeader;
 using trino::detail::applyPage;
+using trino::detail::collectHeaderLine;
+using trino::detail::isValidSessionName;
 using trino::detail::parsePage;
+using trino::detail::stripTrailingSemicolon;
+using trino::detail::urlDecode;
+using trino::detail::urlEncode;
 
 static int  g_checks   = 0;
 static int  g_failures = 0;
@@ -339,6 +346,84 @@ testWithoutRows()
 }
 
 
+/** Process pages the way Client::execute() does: rows are not converted. **/
+static QueryResult
+collectMeta ( const std::vector<std::string> & bodies )
+{
+    QueryResult result;
+    for ( const auto & body : bodies )
+    {
+        Page page = parsePage(body, false);
+        CHECK(applyPage(result, page, nullptr));
+    }
+    return result;
+}
+
+
+static void
+testExecutePages()
+{
+    // INSERT: the count arrives on a later page than the first.
+    QueryResult r = collectMeta({
+        R"J({ "id": "qi", "nextUri": "http://h/1", "stats": { "state": "QUEUED" } })J",
+        R"J({ "id": "qi", "nextUri": "http://h/2", "updateType": "INSERT",
+             "columns": [ { "name": "rows", "type": "bigint" } ] })J",
+        R"J({ "id": "qi", "updateType": "INSERT",
+             "columns": [ { "name": "rows", "type": "bigint" } ],
+             "data": [ [2] ], "updateCount": 2 })J" });
+    CHECK(r.queryId == "qi");
+    CHECK(r.updateType && *r.updateType == "INSERT");
+    CHECK(r.updateCount && *r.updateCount == 2);
+    CHECK(r.rows.empty());
+
+    // DELETE whose connector can't count rows: no updateCount, not zero.
+    r = collectMeta({
+        R"J({ "id": "qd", "updateType": "DELETE",
+             "columns": [ { "name": "rows", "type": "bigint" } ],
+             "data": [ [null] ] })J" });
+    CHECK(r.updateType && *r.updateType == "DELETE");
+    CHECK(! r.updateCount.has_value());
+
+    // DELETE that matched nothing: a real zero.
+    r = collectMeta({
+        R"J({ "id": "qz", "updateType": "DELETE",
+             "columns": [ { "name": "rows", "type": "bigint" } ],
+             "data": [ [0] ], "updateCount": 0 })J" });
+    CHECK(r.updateCount && *r.updateCount == 0);
+
+    // DDL: placeholder result column, no count.
+    r = collectMeta({
+        R"J({ "id": "qc", "nextUri": "http://h/1" })J",
+        R"J({ "id": "qc", "updateType": "CREATE TABLE",
+             "columns": [ { "name": "result", "type": "boolean" } ],
+             "data": [ [true] ] })J" });
+    CHECK(r.updateType && *r.updateType == "CREATE TABLE");
+    CHECK(! r.updateCount.has_value());
+
+    // A SELECT run through execute(): rows drained, no update type.
+    r = collectMeta({
+        R"J({ "id": "qs", "nextUri": "http://h/1",
+             "columns": [ { "name": "a", "type": "integer" } ],
+             "data": [ [1], [2] ] })J",
+        R"J({ "id": "qs", "data": [ [3] ] })J" });
+    CHECK(! r.updateType.has_value());
+    CHECK(! r.updateCount.has_value());
+    CHECK(r.rows.empty());
+
+    // Counts beyond 2^53 are exact.
+    r = collectMeta({
+        R"J({ "id": "qb", "updateType": "INSERT",
+             "updateCount": 9223372036854775807 })J" });
+    CHECK(r.updateCount && *r.updateCount == std::numeric_limits<int64_t>::max());
+
+    // A failed write still throws with withRows = false.
+    CHECK_THROWS(QueryException, collectMeta({
+        R"J({ "id": "qf", "nextUri": "http://h/1" })J",
+        R"J({ "id": "qf", "error": { "message": "Insert query has mismatched column types",
+             "errorCode": 58, "errorName": "TYPE_MISMATCH", "errorType": "USER_ERROR" } })J" }));
+}
+
+
 static void
 testRowHandler()
 {
@@ -417,6 +502,222 @@ testValueConversions()
 }
 
 
+/** Feed raw lines through collectHeaderLine(), as libcurl would. **/
+static std::vector<std::string>
+collectHeaders ( const std::vector<std::string> & lines )
+{
+    std::vector<std::string> headers;
+    for ( const auto & line : lines )
+        collectHeaderLine(headers, line);
+    return headers;
+}
+
+
+static void
+testHeaderLines()
+{
+    // Typical response: status line, headers, blank terminator.
+    auto h = collectHeaders({
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: application/json\r\n",
+        "X-Trino-Set-Schema: tiny\r\n",
+        "\r\n" });
+    CHECK(h.size() == 2);
+    CHECK(h[0] == "Content-Type: application/json");
+    CHECK(h[1] == "X-Trino-Set-Schema: tiny");
+
+    // Interim responses are discarded; only the final block is kept.
+    h = collectHeaders({
+        "HTTP/1.1 100 Continue\r\n",
+        "X-Interim: yes\r\n",
+        "\r\n",
+        "HTTP/2 200\r\n",
+        "x-trino-set-catalog: tpch\r\n",
+        "\r\n" });
+    CHECK(h.size() == 1);
+    CHECK(h[0] == "x-trino-set-catalog: tpch");
+
+    // Bare LF line endings and a line without any terminator.
+    h = collectHeaders({ "HTTP/1.1 200 OK\n", "A: 1\n", "B: 2" });
+    CHECK(h.size() == 2);
+    CHECK(h[0] == "A: 1");
+    CHECK(h[1] == "B: 2");
+
+    // Obsolete folding joins continuation lines with one space.
+    h = collectHeaders({
+        "HTTP/1.1 200 OK\r\n",
+        "X-Long: part one\r\n",
+        " \t part two\r\n",
+        "\tpart three\r\n",
+        "   \r\n",                      // whitespace-only continuation: ignored
+        "\r\n" });
+    CHECK(h.size() == 1);
+    CHECK(h[0] == "X-Long: part one part two part three");
+
+    // A continuation with nothing before it is dropped.
+    h = collectHeaders({ "HTTP/1.1 200 OK\r\n", " orphan\r\n", "C: 3\r\n" });
+    CHECK(h.size() == 1);
+    CHECK(h[0] == "C: 3");
+
+    // Each new status line resets (e.g. a 503 seen on the same handle).
+    h = collectHeaders({
+        "HTTP/1.1 503 Service Unavailable\r\n",
+        "Retry-After: 1\r\n",
+        "\r\n",
+        "HTTP/1.1 200 OK\r\n",
+        "\r\n" });
+    CHECK(h.empty());
+}
+
+
+/** Fold header lines into a SessionUpdate. **/
+static SessionUpdate
+sessionFrom ( const std::vector<std::string> & lines )
+{
+    SessionUpdate update;
+    for ( const auto & line : lines )
+        applyHeader(update, line);
+    return update;
+}
+
+
+static void
+testApplyHeader()
+{
+    // Unrelated and malformed lines change nothing.
+    SessionUpdate u = sessionFrom({
+        "Content-Type: application/json",
+        "X-Trino-Something-New: 1",
+        "no colon here",
+        "" });
+    CHECK(u.empty());
+
+    // USE catalog.schema; mixed-case names, padding and a stray CR.
+    u = sessionFrom({ "x-TRINO-set-catalog:  tpch \r", "X-Trino-Set-Schema:\ttiny" });
+    CHECK(! u.empty());
+    CHECK(u.setCatalog && *u.setCatalog == "tpch");
+    CHECK(u.setSchema && *u.setSchema == "tiny");
+    CHECK(u.unsupported.empty());
+
+    // USE schema only.
+    u = sessionFrom({ "X-Trino-Set-Schema: sf1" });
+    CHECK(! u.setCatalog);
+    CHECK(u.setSchema && *u.setSchema == "sf1");
+
+    // SET SESSION: decoded values, '=' inside the value, an empty value,
+    // and a catalog-qualified name.
+    u = sessionFrom({
+        "X-Trino-Set-Session: query_max_run_time=1m",
+        "X-Trino-Set-Session: a = x%2Cy+z ",
+        "X-Trino-Set-Session: expr=k%3Dv=w",
+        "X-Trino-Set-Session: empty=",
+        "X-Trino-Set-Session: noeq",
+        "X-Trino-Set-Session: hive.compression_codec=ZSTD" });
+    CHECK(u.setSession.size() == 6);
+    CHECK(u.setSession["query_max_run_time"] == "1m");
+    CHECK(u.setSession["a"] == "x,y z");
+    CHECK(u.setSession["expr"] == "k=v=w");
+    CHECK(u.setSession["empty"].empty());
+    CHECK(u.setSession["noeq"].empty());
+    CHECK(u.setSession["hive.compression_codec"] == "ZSTD");
+    CHECK(u.clearSession.empty());
+
+    // RESET SESSION, and the later of set/clear wins.
+    u = sessionFrom({
+        "X-Trino-Set-Session: p=1",
+        "X-Trino-Clear-Session: p",
+        "X-Trino-Clear-Session: q",
+        "X-Trino-Clear-Session: q",
+        "X-Trino-Set-Session: q=2" });
+    CHECK(u.setSession.size() == 1);
+    CHECK(u.setSession["q"] == "2");
+    CHECK(u.clearSession.size() == 1);
+    CHECK(u.clearSession[0] == "p");
+
+    // Unsupported state headers are recorded once each, by canonical name.
+    u = sessionFrom({
+        "x-trino-started-transaction-id: abc",
+        "X-Trino-Added-Prepare: s1=SELECT+1",
+        "X-Trino-Added-Prepare: s2=SELECT+2",
+        "X-Trino-Set-Role: hive=ROLE{admin}",
+        "X-Trino-Set-Path: a.b",
+        "X-Trino-Set-Authorization-User: bob",
+        "X-Trino-Reset-Authorization-User: true",
+        "X-Trino-Deallocated-Prepare: s1",
+        "X-Trino-Clear-Transaction-Id: true" });
+    CHECK(u.unsupported.size() == 8);
+    CHECK(u.unsupported[0] == "X-Trino-Started-Transaction-Id");
+    CHECK(u.unsupported[1] == "X-Trino-Added-Prepare");
+    CHECK(! u.empty());
+
+    // Bad session headers.
+    SessionUpdate bad;
+    CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Set-Session: =v"));
+    CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Set-Session:"));
+    CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Clear-Session:  "));
+    CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Set-Session: p=%zz"));
+    CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Set-Session: a,b=1"));
+    CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Set-Session: a b=1"));
+    CHECK_THROWS(ProtocolException, applyHeader(bad, "X-Trino-Clear-Session: a;b"));
+}
+
+
+static void
+testSessionNames()
+{
+    CHECK(isValidSessionName("query_max_run_time"));
+    CHECK(isValidSessionName("hive.compression_codec"));
+    CHECK(isValidSessionName("A1"));
+    CHECK(! isValidSessionName(""));
+    CHECK(! isValidSessionName("a b"));
+    CHECK(! isValidSessionName("a=b"));
+    CHECK(! isValidSessionName("a,b"));
+    CHECK(! isValidSessionName("a\r\nX-Evil: 1"));
+    CHECK(! isValidSessionName("caf\xC3\xA9"));
+}
+
+
+static void
+testStripSemicolon()
+{
+    CHECK(stripTrailingSemicolon("SELECT 1") == "SELECT 1");
+    CHECK(stripTrailingSemicolon("SELECT 1;") == "SELECT 1");
+    CHECK(stripTrailingSemicolon("SELECT 1 ;\n") == "SELECT 1");
+    CHECK(stripTrailingSemicolon("SELECT 1\n\t ") == "SELECT 1");
+    CHECK(stripTrailingSemicolon("SELECT 1;;") == "SELECT 1;");     // only one is removed
+    CHECK(stripTrailingSemicolon("SELECT ';'") == "SELECT ';'");
+    CHECK(stripTrailingSemicolon("  SELECT 1;") == "  SELECT 1");   // leading text untouched
+    CHECK(stripTrailingSemicolon(";").empty());
+    CHECK(stripTrailingSemicolon("  ; ").empty());
+    CHECK(stripTrailingSemicolon("").empty());
+    CHECK(stripTrailingSemicolon(" \n").empty());
+}
+
+
+static void
+testUrlCoding()
+{
+    CHECK(urlEncode("").empty());
+    CHECK(urlEncode("AZaz09-_.*") == "AZaz09-_.*");
+    CHECK(urlEncode("a b,c=d+e%f") == "a%20b%2Cc%3Dd%2Be%25f");
+    CHECK(urlEncode("caf\xC3\xA9") == "caf%C3%A9");
+    CHECK(urlEncode("\r\n") == "%0D%0A");     // can't break out of the header
+
+    CHECK(urlDecode("").empty());
+    CHECK(urlDecode("a+b%20c") == "a b c");
+    CHECK(urlDecode("%2c%2C") == ",,");
+    CHECK(urlDecode("caf%C3%A9") == "caf\xC3\xA9");
+
+    const std::string tricky = "x = 'a,b' + 100% \xE2\x82\xAC\t/?&#";
+    CHECK(urlDecode(urlEncode(tricky)) == tricky);
+
+    CHECK_THROWS(ProtocolException, urlDecode("%"));
+    CHECK_THROWS(ProtocolException, urlDecode("abc%4"));
+    CHECK_THROWS(ProtocolException, urlDecode("%G1"));
+    CHECK_THROWS(ProtocolException, urlDecode("%1G"));
+}
+
+
 // ----------------------------------------------------------------------
 
 int
@@ -431,8 +732,14 @@ main()
     testQueryErrors();
     testProtocolErrors();
     testWithoutRows();
+    testExecutePages();
     testRowHandler();
     testValueConversions();
+    testHeaderLines();
+    testApplyHeader();
+    testUrlCoding();
+    testSessionNames();
+    testStripSemicolon();
 
     std::cout << (g_checks - g_failures) << "/" << g_checks << " checks passed\n";
     return g_failures == 0 ? 0 : 1;

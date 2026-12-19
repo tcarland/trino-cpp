@@ -23,6 +23,21 @@ writeCallback ( char* ptr, size_t size, size_t nmemb, std::string* out )
     return size * nmemb;
 }
 
+/// libcurl header callback: collects the final response's header lines.
+size_t
+headerCallback ( char * ptr, size_t size, size_t nmemb,
+                 std::vector<std::string> * headers )
+{
+    // Exceptions must not propagate through libcurl's C frames; returning
+    // a short count makes curl_easy_perform() fail with CURLE_WRITE_ERROR.
+    try {
+        detail::collectHeaderLine(*headers, std::string(ptr, size * nmemb));
+    } catch ( ... ) {
+        return 0;
+    }
+    return size * nmemb;
+}
+
 /// RAII wrapper around a CURL easy handle.
 struct CurlHandle {
     CURL* h;
@@ -250,7 +265,7 @@ QueryResult::columnIndex ( const std::string & name ) const
 
 // ── Client ────────────────────────────────────────────────────────────────────
 
-const std::string Client::Version = "0.3.0";
+const std::string Client::Version = "0.4.0";
 
 /**
   * @param uri      Base URI of the Trino coordinator, e.g. "http://host:8080".
@@ -278,8 +293,8 @@ Client::~Client() = default;
 
 // ── Private transport helpers ─────────────────────────────────────────────────
 
-/** POST the SQL to /v1/statement; returns the raw JSON response body. */
-std::string
+/** POST the SQL to /v1/statement; returns the raw JSON body and headers. */
+detail::HttpResponse
 Client::submitQuery ( const std::string & sql ) const
 {
     CurlHandle  curl;
@@ -291,16 +306,23 @@ Client::submitQuery ( const std::string & sql ) const
     hdrs.add("Content-Type: text/plain");
     hdrs.add("Accept: application/json");
 
-    const std::string url = uri_ + "/v1/statement";
-    std::string responseBody;
+    // Names are validated on the way in, and values are URL-encoded, so
+    // neither can break out of the header.
+    for ( const auto & prop : session_ )
+        hdrs.add("X-Trino-Session: " + prop.first + "=" + detail::urlEncode(prop.second));
 
-    curl_easy_setopt(curl, CURLOPT_URL,           url.c_str());
-    curl_easy_setopt(curl, CURLOPT_POST,          1L);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS,    sql.c_str());
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(sql.size()));
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER,    hdrs.list);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCallback);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA,     &responseBody);
+    const std::string url = uri_ + "/v1/statement";
+    detail::HttpResponse response;
+
+    curl_easy_setopt(curl, CURLOPT_URL,            url.c_str());
+    curl_easy_setopt(curl, CURLOPT_POST,           1L);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS,     sql.c_str());
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE,  static_cast<long>(sql.size()));
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER,     hdrs.list);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION,  writeCallback);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA,      &response.body);
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, headerCallback);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA,     &response.headers);
 
     // Enable basic authentication if password is provided
     if ( ! password_.empty() ) {
@@ -318,15 +340,17 @@ Client::submitQuery ( const std::string & sql ) const
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
     if ( httpCode < 200 || httpCode >= 300 ) {
         throw TrinoException("HTTP " + std::to_string(httpCode) +
-                             " submitting query: " + responseBody);
+                             " submitting query: " + response.body);
     }
 
-    return responseBody;
+    return response;
 }
  
 
-/** GET a nextUri, retrying automatically on HTTP 503. Returns JSON body. */
-std::string
+/** GET a nextUri, retrying automatically on HTTP 503. Returns the final
+  * attempt's JSON body and headers.
+ **/
+detail::HttpResponse
 Client::fetchNext ( const std::string & nextUri ) const
 {
     // Trino returns HTTP 503 when the coordinator is under back-pressure.
@@ -342,13 +366,15 @@ Client::fetchNext ( const std::string & nextUri ) const
         hdrs.add("X-Trino-User: " + user_);
         hdrs.add("Accept: application/json");
 
-        std::string responseBody;
+        detail::HttpResponse response;
 
-        curl_easy_setopt(curl, CURLOPT_URL,           nextUri.c_str());
-        curl_easy_setopt(curl, CURLOPT_HTTPGET,       1L);
-        curl_easy_setopt(curl, CURLOPT_HTTPHEADER,    hdrs.list);
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCallback);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA,     &responseBody);
+        curl_easy_setopt(curl, CURLOPT_URL,            nextUri.c_str());
+        curl_easy_setopt(curl, CURLOPT_HTTPGET,        1L);
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER,     hdrs.list);
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION,  writeCallback);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA,      &response.body);
+        curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, headerCallback);
+        curl_easy_setopt(curl, CURLOPT_HEADERDATA,     &response.headers);
 
         // Enable basic authentication if password is provided
         if ( ! password_.empty() ) {
@@ -365,14 +391,14 @@ Client::fetchNext ( const std::string & nextUri ) const
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
 
         if ( httpCode == 200 )
-            return responseBody;
+            return response;
         if ( httpCode == 503 ) {
             std::this_thread::sleep_for(kRetryDelay);
             continue;
         }
 
         throw TrinoException("HTTP " + std::to_string(httpCode) +
-                             " fetching results: " + responseBody);
+                             " fetching results: " + response.body);
     }
 
     throw TrinoException("Exceeded maximum retry attempts polling: " + nextUri);
@@ -381,26 +407,71 @@ Client::fetchNext ( const std::string & nextUri ) const
 
 /** Submit the SQL and follow nextUri until the last page or until the
   * handler returns false. Throws QueryException on a Trino query error.
+  *
+  * A trailing ';' is stripped before submitting. Client-state changes the
+  * server sends in response headers (USE, SET SESSION, RESET SESSION) are
+  * collected over every page and applied only once the statement has
+  * finished successfully; nothing is applied if it fails or the handler
+  * stops early.
+  *
+  * @throws ProtocolException after a successful statement whose state
+  *         change this client can't apply yet (PREPARE, START TRANSACTION,
+  *         SET ROLE, ...). Supported changes from the same statement are
+  *         still applied.
  **/
 void
 Client::runQuery ( const std::string & sql, bool withRows,
-                   const PageHandler & onPage ) const
+                   const PageHandler & onPage )
 {
-    std::string body = submitQuery(sql);
+    detail::SessionUpdate update;
+    detail::HttpResponse  response = submitQuery(detail::stripTrailingSemicolon(sql));
+    std::string           queryId;
 
     while ( true )
     {
         // Throws QueryException if the page reports a failed query.
-        detail::Page page = detail::parsePage(body, withRows);
+        detail::Page page = detail::parsePage(response.body, withRows);
 
-        if ( ! onPage(body, page) )
+        if ( ! page.queryId.empty() )
+            queryId = page.queryId;
+
+        for ( const auto & line : response.headers )
+            detail::applyHeader(update, line);
+
+        // Stopped early: the statement may not have completed, so its
+        // state changes are not applied.
+        if ( ! onPage(response.body, page) )
             return;
 
         // An absent or null nextUri means the coordinator has no more pages.
         if ( page.nextUri.empty() )
-            return;
+            break;
 
-        body = fetchNext(page.nextUri);
+        response = fetchNext(page.nextUri);
+    }
+
+    if ( update.empty() )
+        return;
+
+    if ( update.setCatalog )
+        catalog_ = *update.setCatalog;
+    if ( update.setSchema )
+        schema_ = *update.setSchema;
+
+    for ( const auto & name : update.clearSession )
+        session_.erase(name);
+    for ( const auto & prop : update.setSession )
+        session_[prop.first] = prop.second;
+
+    if ( ! update.unsupported.empty() )
+    {
+        std::string names;
+        for ( const auto & name : update.unsupported )
+            names += ( names.empty() ? "" : ", " ) + name;
+
+        throw ProtocolException("Statement succeeded on the server (query " + queryId +
+                                "), but this client can't apply the state change it "
+                                "returned (" + names + "); the change has no effect");
     }
 }
 
@@ -458,6 +529,40 @@ Client::query ( const std::string & sql, const RowHandler & handler )
 
 
 /**
+  * Execute a statement that doesn't return rows (INSERT, UPDATE, DELETE,
+  * MERGE, CREATE, DROP, ALTER, USE, SET SESSION, ...) and wait for it to
+  * finish.
+  *
+  * Every response page is consumed, so the statement always runs to
+  * completion; it only stops early if an exception is thrown. Any rows
+  * the statement returns are discarded without being converted, so use
+  * query() for SELECT, SHOW and similar statements. Running a SELECT here
+  * is allowed and returns a result with no updateType.
+  *
+  * @param sql    One SQL statement. A trailing ';' is stripped.
+  * @return       Query ID, update type, and affected-row count when the
+  *               connector reports one. A missing count is not zero.
+  * @throws QueryException    if Trino reports that the statement failed.
+  * @throws ProtocolException if a response can't be understood, or the
+  *                           statement changes session state that this
+  *                           client can't apply yet.
+  * @throws TrinoException    on transport or HTTP failure.
+ **/
+ExecuteResult
+Client::execute ( const std::string & sql )
+{
+    QueryResult meta;
+
+    runQuery(sql, false, [&meta] ( const std::string &, detail::Page & page ) {
+        detail::applyPage(meta, page, nullptr);
+        return true;
+    });
+
+    return ExecuteResult{ meta.queryId, meta.updateType, meta.updateCount };
+}
+
+
+/**
   * Execute  SELECT * FROM <table> [LIMIT <limit>].
   *
   * @param table  Fully- or partially-qualified table name.
@@ -507,6 +612,37 @@ Client::select ( const std::string & sql )
 
     output += ']';
     return output;
+}
+
+
+/**
+  * Set a session property for every following statement; same effect as
+  * SET SESSION name = 'value', without a round trip. Trino validates the
+  * property when the next statement is submitted and fails that statement
+  * if the name or value is invalid.
+  *
+  * @param name   Property name, e.g. "query_max_run_time" or
+  *               "hive.compression_codec".
+  * @param value  Property value as text, e.g. "10m", "true", "ZSTD".
+  * @throws std::invalid_argument if `name` isn't made of [A-Za-z0-9_.].
+ **/
+void
+Client::setSessionProperty ( const std::string & name, const std::string & value )
+{
+    if ( ! detail::isValidSessionName(name) )
+        throw std::invalid_argument("Invalid session property name: '" + name + "'");
+
+    session_[name] = value;
+}
+
+
+/** Remove a session property; same effect as RESET SESSION name. No-op
+  * if the property isn't set.
+ **/
+void
+Client::resetSessionProperty ( const std::string & name )
+{
+    session_.erase(name);
 }
 
 } // namespace trino

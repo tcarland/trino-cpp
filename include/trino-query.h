@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -126,6 +127,14 @@ struct QueryResult {
 };
 
 
+/** The outcome of a statement run with Client::execute(). **/
+struct ExecuteResult {
+    std::string                  queryId;
+    std::optional<std::string>   updateType;   // e.g. "INSERT", "CREATE TABLE"; nullopt for queries
+    std::optional<int64_t>       updateCount;  // rows affected, when the connector reports it
+};
+
+
 /** Streaming row callback: called once per row, in order. Return false to
   * stop reading further rows.
  **/
@@ -135,6 +144,7 @@ using RowHandler = std::function<bool ( const std::vector<Column> & columns,
 
 namespace detail {
 struct Page;
+struct HttpResponse;
 }
 
 
@@ -171,10 +181,24 @@ public:
     QueryResult query     ( const std::string & sql );
     QueryResult query     ( const std::string & sql, const RowHandler & handler );
 
+    ExecuteResult  execute ( const std::string & sql );
+
     std::string selectAll ( const std::string& table,
                             std::optional<int> limit = std::nullopt );
 
     std::string select    ( const std::string& sql );
+
+    /** Current catalog and schema. Updated by a successful USE statement. **/
+    const std::string &  catalog() const { return catalog_; }
+    const std::string &  schema()  const { return schema_; }
+
+    /** Session properties sent with every statement (X-Trino-Session).
+      * Updated by successful SET SESSION and RESET SESSION statements.
+     **/
+    const std::map<std::string, std::string> &  sessionProperties() const { return session_; }
+
+    void  setSessionProperty   ( const std::string & name, const std::string & value );
+    void  resetSessionProperty ( const std::string & name );
 
 private:
     
@@ -184,16 +208,18 @@ private:
     std::string user_;
     std::string password_;
 
+    std::map<std::string, std::string>  session_;
+
     // Called once per response page with the raw body and the parsed page.
     // Return false to stop paging.
     using PageHandler = std::function<bool ( const std::string & body,
                                              detail::Page      & page )>;
 
     void runQuery ( const std::string & sql, bool withRows,
-                    const PageHandler & onPage ) const;
+                    const PageHandler & onPage );
 
-    std::string submitQuery ( const std::string & sql ) const;
-    std::string fetchNext   ( const std::string & nextUri ) const;
+    detail::HttpResponse  submitQuery ( const std::string & sql ) const;
+    detail::HttpResponse  fetchNext   ( const std::string & nextUri ) const;
 };
 
 } // namespace trino
