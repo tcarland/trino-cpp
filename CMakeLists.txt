@@ -31,8 +31,8 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 tcmake_require(LIBCURL)
 
 # tcajson, installed under the tca prefix: <prefix>/include/tcajson, <prefix>/lib.
-# tcmake's TCAJSON workspace feature only searches sibling source trees, so
-# look it up explicitly. System paths are searched after TCMAKE_PREFIX.
+# Searched in order: TCMAKE_PREFIX, system paths, then a built sibling source
+# checkout in the workspace (<workspace>/tcajson/{include,lib}).
 
 set(TCAJSON_MIN_VERSION 2.8.0)   # first release with lossless JsonNumber
 
@@ -49,9 +49,34 @@ find_library(TCAJSON_LIBRARY tcajson
     HINTS ${TCMAKE_PREFIX}/lib)
 
 if(NOT TCAJSON_INCLUDE_DIR OR NOT TCAJSON_LIBRARY)
+    # Workspace fallback. The source tree keeps its headers flat in include/,
+    # so expose them through a build-dir shim to keep <tcajson/JSON.h> working.
+    find_path(TCAJSON_WORKSPACE_DIR include/JSON.h
+        PATHS "${TCMAKE_PROJECT}/tcajson" "${CMAKE_SOURCE_DIR}/../tcajson"
+        NO_DEFAULT_PATH)
+    if(TCAJSON_WORKSPACE_DIR)
+        find_library(TCAJSON_WORKSPACE_LIBRARY tcajson
+            PATHS "${TCAJSON_WORKSPACE_DIR}/lib"
+            NO_DEFAULT_PATH)
+        if(NOT TCAJSON_WORKSPACE_LIBRARY)
+            message(FATAL_ERROR
+                "tcajson source found at ${TCAJSON_WORKSPACE_DIR} but not built; "
+                "run 'make arlib' there, or install it and set TCMAKE_PREFIX.")
+        endif()
+        set(_tcajson_shim "${CMAKE_BINARY_DIR}/tcajson-shim")
+        file(MAKE_DIRECTORY "${_tcajson_shim}")
+        file(CREATE_LINK "${TCAJSON_WORKSPACE_DIR}/include" "${_tcajson_shim}/tcajson"
+            SYMBOLIC COPY_ON_ERROR)
+        set(TCAJSON_INCLUDE_DIR "${_tcajson_shim}")
+        set(TCAJSON_LIBRARY     "${TCAJSON_WORKSPACE_LIBRARY}")
+    endif()
+endif()
+
+if(NOT TCAJSON_INCLUDE_DIR OR NOT TCAJSON_LIBRARY)
     message(FATAL_ERROR
-        "tcajson not found (TCMAKE_PREFIX='${TCMAKE_PREFIX}'). Install tcajson "
-        ">= ${TCAJSON_MIN_VERSION} to the prefix and set TCMAKE_PREFIX.")
+        "tcajson not found (TCMAKE_PREFIX='${TCMAKE_PREFIX}', workspace "
+        "'${TCMAKE_PROJECT}'). Install tcajson >= ${TCAJSON_MIN_VERSION} to a "
+        "prefix and set TCMAKE_PREFIX, or build it as a sibling checkout.")
 endif()
 
 file(STRINGS "${TCAJSON_INCLUDE_DIR}/tcajson/JSON.h" _tcajson_ver_line
