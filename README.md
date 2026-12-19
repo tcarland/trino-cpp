@@ -3,9 +3,9 @@
 A C++ library for querying [Trino](https://trino.io) via its HTTP REST
 API using **libcurl** for transport.
 
-There is no official C++ driver for Trino; this project demonstrates how to
-speak the Trino REST protocol directly and can serve as a starting point for
-embedding Trino queries in a C++ application.
+There is no official C++ driver for Trino; this project implements 
+the Trino REST protocol directly for embedding Trino queries into 
+a C++ application.
 
 ---
 

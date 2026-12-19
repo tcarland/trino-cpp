@@ -35,7 +35,8 @@ Transport details:
 - Basic auth is used when a password is provided.
 - Response headers are captured, and session properties are sent as `X-Trino-Session`.
 
-Not supported yet: bulk writes, transactions, cancellation, and timeouts.
+Not supported yet: transactions, cancellation, and timeouts. Bulk insert
+(item 4) is in design.
 
 ---
 
@@ -146,17 +147,29 @@ Trino 484 (172/172 checks, also under ASan/UBSan).
 concatenates the table name straight into the SQL. The escaping helper is
 also needed for bulk insert.
 
-### 4. Bulk insert
+### 4. Bulk insert and table maintenance
 
-**Goal:** something like
-`insertBatch(table, columns, rows, batchSize = 1000)`.
+**Status: design accepted.**
+**Design doc:** [`design-bulk-insert.md`](docs/design-bulk-insert.md).
+Probing Trino 484 showed a fixed cost of about 0.4 s per `INSERT` on
+Iceberg (one commit each), so batches should be as large as Trino's
+1,000,000-character statement limit allows; the design uses 10,000 rows
+per statement rather than 1,000.
+
+**Goal:** `insert(table, columns, rows, options)`.
 
 - Split rows into multi-row
   `INSERT INTO t (cols) VALUES (...), (...)` statements, using item 3's
-  escaping.
-- Return the total `updateCount`, and report which batch failed.
-- Optional: a `std::function` row source for streaming input, plus
-  `insertSelect()` / CTAS (`CREATE TABLE ... AS SELECT`) helpers.
+  escaping, bounded by `maxRows` and `maxChars`.
+- Accept a vector of rows or a `std::function` row source for streaming
+  input, with an optional `onBatch` progress callback.
+- Return the total row count; on failure, throw `InsertException` reporting
+  the rows already committed and the failing row where Trino gives one.
+- `insertSelect()` / CTAS helpers are left out for now.
+- Table maintenance, run manually after loads: a generic
+  `ALTER TABLE ... EXECUTE` method plus helpers for all eight Iceberg
+  table procedures, and `iceberg::setMinRetention()` for short
+  retention thresholds.
 
 **Caveat:** `INSERT ... VALUES` through the coordinator is slow for very
 large loads. Document batch size as the tuning knob, and recommend the usual
