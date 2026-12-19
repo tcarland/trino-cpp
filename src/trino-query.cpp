@@ -265,7 +265,7 @@ QueryResult::columnIndex ( const std::string & name ) const
 
 // ── Client ────────────────────────────────────────────────────────────────────
 
-const std::string Client::Version = "0.4.1";
+const std::string Client::Version = "0.5.0";
 
 /**
   * @param uri      Base URI of the Trino coordinator, e.g. "http://host:8080".
@@ -675,7 +675,12 @@ Client::execute ( const std::string & sql, std::initializer_list<Param> params )
 /**
   * Execute  SELECT * FROM <table> [LIMIT <limit>].
   *
-  * @param table  Fully- or partially-qualified table name.
+  * `table` is inserted into the SQL as written, unquoted, so it can be a
+  * qualified name such as "hive.web.orders" or a quoted one. It must come
+  * from a trusted source: anything else in it runs as SQL. For names from
+  * user input, use selectAll(nameParts, limit), which quotes each part.
+  *
+  * @param table  Fully- or partially-qualified table name (trusted SQL).
   * @param limit  Optional LIMIT clause value.
   * @return       Raw JSON array where each element is one Trino response page.
   * @throws QueryException    if Trino reports that the query failed.
@@ -691,6 +696,38 @@ Client::selectAll ( const std::string & table, std::optional<int> limit )
         sql += " LIMIT " + std::to_string(*limit);
 
     return select(sql);
+}
+
+
+/**
+  * Execute  SELECT * FROM "<part>"."<part>"... [LIMIT <limit>], quoting
+  * each name part with quoteIdentifier(), so the parts may come from
+  * untrusted input:
+  *
+  *   client.selectAll({ "hive", "web", tableName }, 100);
+  *
+  * A dot inside one part is part of that name. Quoting doesn't change
+  * case handling: most connectors still match names case-insensitively.
+  *
+  * @param nameParts  [[catalog,] schema,] table.
+  * @throws std::invalid_argument for an empty list, or an empty part or
+  *         one containing a NUL byte (before anything is sent).
+  * @throws Same as selectAll(table, limit).
+ **/
+std::string
+Client::selectAll ( const std::vector<std::string> & nameParts, std::optional<int> limit )
+{
+    return selectAll(quoteIdentifier(nameParts), limit);
+}
+
+
+/** Same as selectAll(nameParts, limit). Needed so a braced list such as
+  * { "web", "t" } isn't ambiguous with the std::string overload.
+ **/
+std::string
+Client::selectAll ( std::initializer_list<std::string> nameParts, std::optional<int> limit )
+{
+    return selectAll(std::vector<std::string>(nameParts), limit);
 }
 
 

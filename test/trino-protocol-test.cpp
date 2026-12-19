@@ -867,6 +867,12 @@ CALL_COMPILES(ExecVec,        execute("", params));
 CALL_COMPILES(CharParam,      query("", { 'c' }));
 CALL_COMPILES(PtrParam,       query("", { static_cast<const int *>(nullptr) }));
 CALL_COMPILES(ExecHandler,    execute("", params, handler));
+CALL_COMPILES(SelLiteral,     selectAll("hive.web.t"));
+CALL_COMPILES(SelString,      selectAll(str, 10));
+CALL_COMPILES(SelTwo,         selectAll({ "web", "t" }));
+CALL_COMPILES(SelThree,       selectAll({ "hive", "web", str }, 10));
+CALL_COMPILES(SelOne,         selectAll({ "t" }));
+CALL_COMPILES(SelVec,         selectAll(std::vector<std::string>{ "t" }, std::nullopt));
 
 static_assert(Mixed<Client>::value);
 static_assert(NullOnly<Client>::value);
@@ -886,6 +892,12 @@ static_assert(ExecVec<Client>::value);
 static_assert(! CharParam<Client>::value);      // a char is not a number
 static_assert(! PtrParam<Client>::value);       // a pointer is not a bool
 static_assert(! ExecHandler<Client>::value);    // execute() has no row handler
+static_assert(SelLiteral<Client>::value);
+static_assert(SelString<Client>::value);
+static_assert(SelTwo<Client>::value);           // not the std::string iterator-pair ctor
+static_assert(SelThree<Client>::value);
+static_assert(SelOne<Client>::value);
+static_assert(SelVec<Client>::value);
 
 static_assert(std::is_same_v<decltype(std::declval<Client &>().execute("", { 1 })),
                              trino::ExecuteResult>);

@@ -437,10 +437,19 @@ clang isn't installed here):
 
 `selectAll(table, limit)` concatenates `table` unquoted. Per §10,
 question 2, it stays as-is (it takes a possibly qualified name, which
-can't be quoted as one string). Its documentation will say that `table`
-must be trusted, and a new overload
-`selectAll(const std::vector<std::string> & nameParts, limit)` uses
-`quoteIdentifier()`.
+can't be quoted as one string). Its documentation now says that `table`
+must be trusted, and new overloads
+`selectAll(const std::vector<std::string> & nameParts, limit)` and
+`selectAll(std::initializer_list<std::string> nameParts, limit)` use
+`quoteIdentifier()`. The `initializer_list` overload is needed for the same
+reason as in §5.2: `selectAll({ "web", "t" })` would otherwise be ambiguous
+with the `std::string` overload.
+
+On Trino 484 (Iceberg): `selectAll({ "default", "t UNION SELECT 1" })`
+fails with `TABLE_NOT_FOUND` for the whole text as one name, and a
+mixed-case table is also found by its lower-case spelling. Iceberg's
+metastore rejects table names containing spaces or `"` ("not a valid
+object name"), so those are a connector limit, not a quoting issue.
 
 ## 6. Compatibility
 
@@ -499,7 +508,10 @@ test):
   fail with `NOT_FOUND`; names are case-sensitive (§3).
 - **Verified:** `SET SESSION x = ?` through `execute(sql, params)` still
   returns the `X-Trino-Set-Session` header (§3).
-- `quoteIdentifier()` on a table name with a space and a `"`.
+- `quoteIdentifier()` / `selectAll(nameParts)` on a mixed-case scratch
+  table, and a name part carrying `UNION SELECT` (→ `TABLE_NOT_FOUND`).
+  Names with a space or `"` are rejected by the Iceberg metastore (§5.6),
+  so those are covered by unit tests only.
 
 **Hygiene:** warning-free with `-Wall -Wextra`; unit and integration tests
 under ASan/UBSan.

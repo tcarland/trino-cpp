@@ -360,3 +360,11 @@ statement before it is sent, since Trino rejects it.
 `selectAll(table, limit)` and `select(sql)` are still available. They
 return every response page joined into one JSON array string, and now
 throw `QueryException` when the query fails.
+
+`selectAll(table, limit)` puts `table` into the SQL unquoted, so only pass
+trusted names. For names from user input, pass the parts instead; each is
+quoted with `trino::quoteIdentifier()`:
+
+```cpp
+std::string json = client.selectAll({ "hive", "web", tableName }, 100);
+```

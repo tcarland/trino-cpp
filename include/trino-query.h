@@ -295,7 +295,14 @@ public:
     ExecuteResult  execute ( const std::string & sql, const Params & params );
     ExecuteResult  execute ( const std::string & sql, std::initializer_list<Param> params );
 
+    /** `table` is inserted into the SQL unquoted, so it must be trusted;
+      * use the name-parts overloads for names that come from input.
+     **/
     std::string selectAll ( const std::string& table,
+                            std::optional<int> limit = std::nullopt );
+    std::string selectAll ( const std::vector<std::string> & nameParts,
+                            std::optional<int> limit = std::nullopt );
+    std::string selectAll ( std::initializer_list<std::string> nameParts,
                             std::optional<int> limit = std::nullopt );
 
     std::string select    ( const std::string& sql );
