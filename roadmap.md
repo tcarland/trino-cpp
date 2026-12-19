@@ -57,9 +57,8 @@ Item 5 doesn't depend on the others and can be scheduled at any point.
 
 **Status: implemented** in 0.3.0 (tagged `v0.3.0`). See
 [design §10 "As Built"](docs/design-structured-results.md#10-as-built).
-Remaining: an integration run against a real Trino server, and updating
-tcmake's `trinocpp` registration so downstream projects also link
-`tcajson`.
+Remaining: none. The real-server run was completed with item 2 (Trino
+484), and the tcmake / tcamake registrations now pull in `tcajson`.
 
 **Goal:** return parsed, typed results instead of raw JSON, and fail loudly
 when a query fails.
@@ -107,10 +106,11 @@ item also depends on parsing responses.
 instead of a result set. Bulk insert (item 4) builds on this. `QueryResult`
 already captures `updateType` and `updateCount` (item 1).
 
-**Status: implemented** for 0.4.0 (branch `tca040`, not yet tagged).
-Remaining before release: the integration checklist against a real Trino
-server ([design §7](docs/design-execute.md#7-testing), rollout step 6),
-which also covers item 1's outstanding real-server run.
+**Status: implemented and verified** for 0.4.0 (branch `tca040`, not yet
+tagged). The integration checklist
+([design §7](docs/design-execute.md#7-testing)) passed against Trino 484
+using the opt-in `test/trino-integration-test.cpp`, which also covered
+item 1's real-server run. Findings are in design §8 step 6.
 
 **Design doc:** [`design-execute.md`](docs/design-execute.md). It also covers
 capturing response headers so that `USE` and `SET SESSION` / `RESET
@@ -121,6 +121,15 @@ and 5 will implement.
 ### 3. Prepared statements and parameter binding
 
 **Goal:** safe, reusable parameterized queries.
+
+**Status: design accepted** (target 0.5.0); implementation starts on a new
+branch. **Design doc:**
+[`design-prepared-statements.md`](docs/design-prepared-statements.md).
+Probing Trino 484 changed the plan: `query(sql, params)` binds `?`
+parameters with a single `EXECUTE IMMEDIATE ... USING` request (Trino 418
+and later), so the server finds the placeholders and no client state is
+needed. The prepared-statement headers below are still implemented, so
+SQL-level `PREPARE` / `EXECUTE` work.
 
 - Support `PREPARE name FROM ...` and `EXECUTE name USING ...`.
 - Track prepared statements client-side and send them on each request via
@@ -176,15 +185,17 @@ These are outside the roadmap but worth fixing along the way:
 - ~~**`make install` can delete another library's headers.**~~ Fixed: the
   `install` target now uses only `TCMAKE_PREFIX` and installs our headers
   to `$(TCMAKE_PREFIX)/include/trinoquery/`.
-- **`make install` with the default prefix:** when `TCMAKE_PREFIX` is
-  unset, the `Makefile` defaults it to `.`, so `make install` copies
-  `include/` into `./include/trinoquery/` (a nested copy of itself). The
-  `make help` text also still mentions `PREFIX` and `/usr/local`.
+- ~~**`make install` with the default prefix.**~~ Fixed: there's no
+  default `TCMAKE_PREFIX`; `make install` stops with a message when it's
+  unset or points at the source tree, and `make help` describes
+  `TCMAKE_PREFIX`.
 - ~~**README is out of date.**~~ Updated with item 1.
 - ~~**Unimplemented `-q` option.**~~ `src/main.cpp` implements `-q/--query`.
-- **`getopt_long` result stored in `char`:** `main.cpp` stores the result
-  in `char optChar` and compares it with `EOF`. That comparison fails on
-  platforms where `char` is unsigned. It should be an `int`.
+- ~~**`getopt_long` result stored in `char`.**~~ Fixed: `optChar` is an
+  `int`, compared with `-1`.
+- ~~**Downstream link failure.**~~ Fixed in tcmake (`DEPENDS TCAJSON
+  LIBCURL` on the `trinocpp` registration) and tcamake (`NEED_TRINOCPP`
+  links `-ltrino-query -ltcajson -lcurl` and uses `include/trinoquery`).
 - **Hand-synced version:** `Client::Version` is hard-coded and must be kept
   in sync with `project(... VERSION ...)` in `CMakeLists.txt`. Consider
   generating it from CMake.

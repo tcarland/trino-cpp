@@ -11,7 +11,7 @@
  *    TRINO_CATALOG        writable catalog for scratch tables. Default: iceberg
  *    TRINO_SCHEMA         writable schema. Default: default
  *
- *  Scratch tables are named trinocpp_it_<pid>_* and dropped on exit.
+ *  Scratch tables are named trinocpp_it_<time>_<pid>_* and dropped on exit.
  */
 #include "trino-query.h"
 
@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <ctime>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -213,9 +214,11 @@ testExecute ( Client & client, const std::string & t )
         er = client.execute("CREATE TABLE " + t + " (id bigint, name varchar)");
     }
     catch ( const QueryException & ex ) {
-        // Storage problems are the server's, not ours: report and skip the
-        // write tests rather than fail everything after them.
-        std::cout << "  SKIPPED write tests: cannot create a scratch table in "
+        // Count one failure and skip the remaining write tests, which all
+        // depend on the scratch table.
+        ++g_checks;
+        ++g_failures;
+        std::cerr << "  FAILED write tests: cannot create a scratch table in "
                   << t.substr(0, t.rfind('.')) << ": " << ex.errorName() << ": "
                   << ex.message() << "\n"
                   << "  (set TRINO_CATALOG / TRINO_SCHEMA to a writable schema)\n";
@@ -417,6 +420,7 @@ main ( )
     }
 
     const std::string t = catalog + "." + schema + ".trinocpp_it_"
+                        + std::to_string(::time(nullptr)) + "_"
                         + std::to_string(::getpid());
 
     std::cout << "trino-query " << Client::Version << " against " << uri
