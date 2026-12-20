@@ -169,6 +169,7 @@ After five single-row `INSERT`s: 5 data files, 5 manifests, 6 snapshots.
 | `EXECUTE rollback_to_snapshot(snapshot_id => 12345)` | `GENERIC_INTERNAL_ERROR: Cannot roll back to unknown snapshot id: 12345` |
 | `EXECUTE add_files(location => 's3://...', format => 'PARQUET' [, recursive_directory => 'fail'])` | arguments accepted; with a missing location: `ICEBERG_COMMIT_ERROR: Failed to add files: Failed to list location` |
 | `EXECUTE add_files(location => ...)` (no `format`) | `INVALID_PROCEDURE_ARGUMENT: Required procedure argument 'format' is missing` (no position) |
+| `EXECUTE add_files(...)` on a partitioned table | `INVALID_PROCEDURE_ARGUMENT: The procedure does not support partitioned tables` |
 | `EXECUTE add_files_from_table(schema_name => 'default', table_name => 'x' [, partition_filter => map(ARRAY['p'], ARRAY['x']), recursive_directory => 'fail'])` | arguments accepted; with a missing source table: `NOT_FOUND: Table 'default.x' not found` |
 | `EXECUTE set_current_snapshot`, `cherrypick_snapshot`, `rewrite_data_files`, `rewrite_manifests`, `vacuum`, `migrate`, `register_table` | `PROCEDURE_NOT_FOUND`: Spark-only, or `CALL` procedures rather than table procedures |
 | `system.metadata.table_procedures`, `system.metadata.procedures` | `TABLE_NOT_FOUND`: Trino has no table listing table procedures, so the list above was found by probing |
@@ -580,9 +581,13 @@ void  resetMinRetention ( Client & client, const std::string & catalog = "" );
   `optimize` / `vacuum`, ...) work through the generic method without new
   code.
 
-Internal (`detail`, unit-tested):
+Internal (`detail`, unit-tested; `src/trino-maintenance.h`, not
+installed, except `varcharMapParam()`, which is declared in the public
+header so `Param` can befriend it):
 
 ```cpp
+bool  isProcedureName ( const std::string & name );   // [A-Za-z_][A-Za-z0-9_]*
+
 std::string  tableProcedureSql ( const std::vector<std::string> & table,
                                  const std::string & procedure,
                                  const ProcedureArgs & args,

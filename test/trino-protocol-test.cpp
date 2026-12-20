@@ -1,11 +1,13 @@
 /*  Unit tests for Trino response parsing (src/trino-protocol.h), the
  *  public Value / QueryResult / QueryException types, parameter literals /
- *  identifier quoting (Param, sqlLiteral, quoteIdentifier), and the INSERT
- *  statement builder (src/trino-insert.h). No server needed: every
+ *  identifier quoting (Param, sqlLiteral, quoteIdentifier), the INSERT
+ *  statement builder (src/trino-insert.h), and table procedure statements
+ *  (src/trino-maintenance.h). No server needed: every
  *  response case feeds recorded bodies through the same code the Client
  *  uses.
  */
 #include "trino-insert.h"
+#include "trino-maintenance.h"
 #include "trino-protocol.h"
 #include "trino-query.h"
 
@@ -27,6 +29,7 @@ using trino::InsertException;
 using trino::InsertOptions;
 using trino::InsertResult;
 using trino::Param;
+using trino::ProcedureArgs;
 using trino::Params;
 using trino::ProtocolException;
 using trino::QueryException;
@@ -44,13 +47,17 @@ using trino::detail::applyPage;
 using trino::detail::collectHeaderLine;
 using trino::detail::insertHeader;
 using trino::detail::isValidSessionName;
+using trino::detail::isProcedureName;
 using trino::detail::mapImmediateLocation;
 using trino::detail::parsePage;
+using trino::detail::procedureMetrics;
 using trino::detail::remapImmediateError;
 using trino::detail::stripTrailingSemicolon;
+using trino::detail::tableProcedureSql;
 using trino::detail::urlDecode;
 using trino::detail::urlEncode;
 using trino::detail::utf16Length;
+using trino::detail::varcharMapParam;
 using trino::detail::wrapExecuteImmediate;
 
 static int  g_checks   = 0;
@@ -1547,6 +1554,180 @@ testInsertValidation()
 }
 
 
+// ── Table maintenance (design-bulk-insert.md §5.7) ────────────────────────
+
+static void
+testTableProcedureSql()
+{
+    CHECK(isProcedureName("optimize"));
+    CHECK(isProcedureName("OPTIMIZE_manifests"));
+    CHECK(isProcedureName("_x1"));
+    CHECK(! isProcedureName(""));
+    CHECK(! isProcedureName("1a"));
+    CHECK(! isProcedureName("a b"));
+    CHECK(! isProcedureName("a;"));
+    CHECK(! isProcedureName("opt-imize"));
+    CHECK(! isProcedureName("\"x\""));
+    CHECK(! isProcedureName("caf\xC3\xA9"));
+
+    CHECK(tableProcedureSql({ "t" }, "optimize", {}, "")
+          == "ALTER TABLE \"t\" EXECUTE optimize");
+    CHECK(tableProcedureSql({ "iceberg", "default", "t" }, "optimize",
+                            { { "file_size_threshold", "128MB" } }, "")
+          == "ALTER TABLE \"iceberg\".\"default\".\"t\" EXECUTE optimize(file_size_threshold => '128MB')");
+    CHECK(tableProcedureSql({ "t" }, "p", { { "b", 1 }, { "a", "it's" }, { "c", nullptr } }, "")
+          == "ALTER TABLE \"t\" EXECUTE p(b => 1, a => 'it''s', c => NULL)");
+    CHECK(tableProcedureSql({ "t" }, "rollback_to_snapshot",
+                            { { "snapshot_id", int64_t(7457193584045820739) } }, "")
+          == "ALTER TABLE \"t\" EXECUTE rollback_to_snapshot(snapshot_id => 7457193584045820739)");
+    CHECK(tableProcedureSql({ "we\"ird" }, "optimize", {}, "")
+          == "ALTER TABLE \"we\"\"ird\" EXECUTE optimize");
+
+    // WHERE: appended as written; blank is none.
+    CHECK(tableProcedureSql({ "t" }, "optimize", {}, "part = 'a'")
+          == "ALTER TABLE \"t\" EXECUTE optimize WHERE part = 'a'");
+    CHECK(tableProcedureSql({ "t" }, "optimize", { { "file_size_threshold", "1MB" } },
+                            "part = " + sqlLiteral("x'y"))
+          == "ALTER TABLE \"t\" EXECUTE optimize(file_size_threshold => '1MB') WHERE part = 'x''y'");
+    CHECK(tableProcedureSql({ "t" }, "optimize", {}, " \n\t")
+          == "ALTER TABLE \"t\" EXECUTE optimize");
+
+    // A map argument.
+    CHECK(tableProcedureSql({ "t" }, "add_files_from_table",
+                            { { "schema_name", "s" }, { "table_name", "h" },
+                              { "partition_filter", varcharMapParam({ { "p", "x" } }) } }, "")
+          == "ALTER TABLE \"t\" EXECUTE add_files_from_table(schema_name => 's', table_name => 'h', "
+             "partition_filter => MAP(ARRAY['p'], ARRAY['x']))");
+
+    // Names that can't be written unquoted, and bad table names.
+    CHECK_THROWS(std::invalid_argument, tableProcedureSql({ "t" }, "", {}, ""));
+    CHECK_THROWS(std::invalid_argument, tableProcedureSql({ "t" }, "a b", {}, ""));
+    CHECK_THROWS(std::invalid_argument, tableProcedureSql({ "t" }, "optimize;", {}, ""));
+    CHECK_THROWS(std::invalid_argument, tableProcedureSql({ "t" }, "1a", {}, ""));
+    CHECK_THROWS(std::invalid_argument, tableProcedureSql({ "t" }, "p", { { "", 1 } }, ""));
+    CHECK_THROWS(std::invalid_argument, tableProcedureSql({ "t" }, "p", { { "a", 1 }, { "x y", 2 } }, ""));
+    CHECK_THROWS(std::invalid_argument, tableProcedureSql({ "t" }, "p", { { "a=>1) --", 1 } }, ""));
+    CHECK_THROWS(std::invalid_argument, tableProcedureSql({}, "optimize", {}, ""));
+    CHECK_THROWS(std::invalid_argument, tableProcedureSql({ "s", "" }, "optimize", {}, ""));
+}
+
+
+static void
+testProcedureMetrics()
+{
+    using K = Value::Kind;
+
+    // The §3 optimize result.
+    QueryResult r;
+    r.columns = { { "metric_name", "varchar" }, { "metric_value", "bigint" } };
+    r.rows    = { { Value(K::String, "rewritten_data_files_count"), Value(K::Number, "5") },
+                  { Value(K::String, "removed_delete_files_count"), Value(K::Number, "0") },
+                  { Value(K::String, "added_data_files_count"),     Value(K::Number, "2") } };
+    auto m = procedureMetrics(r);
+    CHECK(m.size() == 3);
+    CHECK(m["rewritten_data_files_count"] == 5);
+    CHECK(m["removed_delete_files_count"] == 0);
+    CHECK(m["added_data_files_count"] == 2);
+
+    // Large values keep their precision.
+    r.rows = { { Value(K::String, "deleted_bytes"), Value(K::Number, "9007199254740993") } };
+    CHECK(procedureMetrics(r).at("deleted_bytes") == 9007199254740993LL);
+
+    // No rows (expire_snapshots): empty.
+    r.rows.clear();
+    CHECK(procedureMetrics(r).empty());
+
+    // Other column order and extra columns.
+    QueryResult o;
+    o.columns = { { "x", "varchar" }, { "metric_value", "bigint" }, { "metric_name", "varchar" } };
+    o.rows    = { { Value(K::String, "-"), Value(K::Number, "7"), Value(K::String, "n") } };
+    CHECK(procedureMetrics(o).at("n") == 7);
+
+    // NULL names or values are skipped.
+    o.rows = { { Value(), Value(), Value(K::String, "a") },
+               { Value(), Value(K::Number, "1"), Value() },
+               { Value(), Value(K::Number, "2"), Value(K::String, "b") } };
+    m = procedureMetrics(o);
+    CHECK(m.size() == 1);
+    CHECK(m["b"] == 2);
+
+    // Any other result: empty.
+    QueryResult other;
+    other.columns = { { "rows", "bigint" } };
+    other.rows    = { { Value(K::Number, "3") } };
+    CHECK(procedureMetrics(other).empty());
+    CHECK(procedureMetrics(QueryResult{}).empty());
+
+    // A value that isn't an integer.
+    QueryResult bad;
+    bad.columns = { { "metric_name", "varchar" }, { "metric_value", "varchar" } };
+    bad.rows    = { { Value(K::String, "a"), Value(K::String, "abc") } };
+    CHECK_THROWS(ValueError, procedureMetrics(bad));
+}
+
+
+static void
+testVarcharMapParam()
+{
+    CHECK(varcharMapParam({}).literal() == "MAP(ARRAY[], ARRAY[])");
+    CHECK(varcharMapParam({ { "p", "x" } }).literal() == "MAP(ARRAY['p'], ARRAY['x'])");
+    CHECK(varcharMapParam({ { "b", "2" }, { "a", "1" } }).literal()
+          == "MAP(ARRAY['a', 'b'], ARRAY['1', '2'])");
+    CHECK(varcharMapParam({ { "it's", "o'k" } }).literal() == "MAP(ARRAY['it''s'], ARRAY['o''k'])");
+    CHECK(sqlLiteral(varcharMapParam({ { "k", "" } })) == "MAP(ARRAY['k'], ARRAY[''])");
+    CHECK_THROWS(std::invalid_argument, varcharMapParam({ { "k", "\xFF" } }));
+}
+
+
+static void
+testMaintenanceClient()
+{
+    namespace ice = trino::iceberg;
+
+    // Nothing listens on port 1: these must fail before a request.
+    Client c("http://127.0.0.1:1", "iceberg", "default");
+
+    CHECK_THROWS(std::invalid_argument, c.executeTableProcedure({ "t" }, "a b"));
+    CHECK_THROWS(std::invalid_argument, c.executeTableProcedure({ "t" }, "p", { { "x y", 1 } }));
+    CHECK_THROWS(std::invalid_argument, c.executeTableProcedure({}, "optimize"));
+    CHECK_THROWS(std::invalid_argument, ice::optimize(c, { "" }));
+    CHECK_THROWS(std::invalid_argument, ice::addFilesFromTable(c, { "t" }, "s", "h",
+                                                               { { { "p", "\xFF" } }, std::nullopt }));
+
+    // A valid statement is sent (and fails in transport).
+    CHECK_THROWS(trino::TrinoException, ice::optimizeManifests(c, { "t" }));
+
+    // Retention properties: the client's catalog, or the one given.
+    const auto & s = c.sessionProperties();
+
+    ice::setMinRetention(c, "0s");
+    CHECK(s.size() == 2);
+    CHECK(s.count("iceberg.expire_snapshots_min_retention") == 1);
+    CHECK(s.at("iceberg.expire_snapshots_min_retention") == "0s");
+    CHECK(s.at("iceberg.remove_orphan_files_min_retention") == "0s");
+
+    ice::setMinRetention(c, "1h", "lake");
+    CHECK(s.size() == 4);
+    CHECK(s.at("lake.expire_snapshots_min_retention") == "1h");
+    CHECK(s.at("lake.remove_orphan_files_min_retention") == "1h");
+
+    ice::resetMinRetention(c);
+    CHECK(s.size() == 2);
+    CHECK(s.count("iceberg.expire_snapshots_min_retention") == 0);
+    ice::resetMinRetention(c, "lake");
+    CHECK(s.empty());
+
+    CHECK_THROWS(std::invalid_argument, ice::setMinRetention(c, "1h", "bad catalog"));
+    CHECK(s.empty());
+
+    Client nocat("http://127.0.0.1:1", "", "");
+    CHECK_THROWS(std::invalid_argument, ice::setMinRetention(nocat, "1h"));
+    CHECK_THROWS(std::invalid_argument, ice::resetMinRetention(nocat));
+    ice::setMinRetention(nocat, "1h", "iceberg");
+    CHECK(nocat.sessionProperties().size() == 2);
+}
+
+
 // ----------------------------------------------------------------------
 
 int
@@ -1585,6 +1766,10 @@ main()
     testInsertBuilderLines();
     testInsertException();
     testInsertValidation();
+    testTableProcedureSql();
+    testProcedureMetrics();
+    testVarcharMapParam();
+    testMaintenanceClient();
 
     std::cout << (g_checks - g_failures) << "/" << g_checks << " checks passed\n";
     return g_failures == 0 ? 0 : 1;

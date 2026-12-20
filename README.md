@@ -220,6 +220,8 @@ trino-cpp/
 │   ├── trino-param.cpp        # Param literals, sqlLiteral(), quoteIdentifier()
 │   ├── trino-insert.h         # Internal: multi-row INSERT builder (not installed)
 │   ├── trino-insert.cpp       # Client::insert(), InsertException, INSERT batching
+│   ├── trino-maintenance.h    # Internal: table procedure SQL and metrics (not installed)
+│   ├── trino-maintenance.cpp  # executeTableProcedure(), trino::iceberg maintenance
 │   └── main.cpp               # trinoquery CLI / table printer
 └── test/
     ├── trino-protocol-test.cpp     # Unit tests on recorded responses (make test)

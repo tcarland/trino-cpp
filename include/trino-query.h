@@ -147,9 +147,18 @@ using RowHandler = std::function<bool ( const std::vector<Column> & columns,
                                         const Row                 & row )>;
 
 
+class Param;
+
 namespace detail {
 struct Page;
 struct HttpResponse;
+
+/** MAP(ARRAY['k', ...], ARRAY['v', ...]): a map(varchar, varchar) literal,
+  * for table procedure arguments (Param has no map kind). Every key and
+  * value is quoted like a Param string.
+  * @throws std::invalid_argument if a key or value isn't valid UTF-8.
+ **/
+Param  varcharMapParam ( const std::map<std::string, std::string> & m );
 
 /** Integral types accepted by Param: not bool, not character types. **/
 template <typename T>
@@ -226,6 +235,8 @@ public:
 private:
     struct Raw {};
     Param ( Raw, std::string literal ) : literal_(std::move(literal)) {}
+
+    friend Param  detail::varcharMapParam ( const std::map<std::string, std::string> & m );
 
     static std::string  SignedLiteral   ( long long v );
     static std::string  UnsignedLiteral ( unsigned long long v );
@@ -330,6 +341,20 @@ private:
 };
 
 
+// ── Table maintenance ──────────────────────────────────────────────────────────
+
+/** Arguments for a table procedure, in order: name => value. **/
+using ProcedureArgs = std::vector<std::pair<std::string, Param>>;
+
+
+/** The outcome of a table procedure (ALTER TABLE ... EXECUTE). **/
+struct ProcedureResult {
+    std::string                      queryId;
+    std::map<std::string, int64_t>   metrics;   // metric_name -> metric_value; may be empty
+    QueryResult                      result;    // the full result
+};
+
+
 // ── Client ────────────────────────────────────────────────────────────────────
 
 /**
@@ -389,6 +414,15 @@ public:
                            const RowSource                & source,
                            const InsertOptions            & options = {} );
 
+    /** ALTER TABLE <table> EXECUTE <procedure>[(<name> => <value>, ...)]
+      * [WHERE <where>]; see src/trino-maintenance.cpp. `where` is inserted
+      * unquoted and must be trusted SQL.
+     **/
+    ProcedureResult  executeTableProcedure ( const std::vector<std::string> & table,
+                                             const std::string              & procedure,
+                                             const ProcedureArgs            & args  = {},
+                                             const std::string              & where = "" );
+
     /** `table` is inserted into the SQL unquoted, so it must be trusted;
       * use the name-parts overloads for names that come from input.
      **/
@@ -442,5 +476,60 @@ private:
     detail::HttpResponse  submitQuery ( const std::string & sql ) const;
     detail::HttpResponse  fetchNext   ( const std::string & nextUri ) const;
 };
+
+
+// ── Iceberg table maintenance ──────────────────────────────────────────────────
+
+/** Wrappers for the Iceberg connector's table procedures, run on demand
+  * (e.g. after loading with Client::insert()). Each one is
+  * Client::executeTableProcedure() with the procedure's argument names;
+  * see src/trino-maintenance.cpp. Durations ("7d") and sizes ("128MB")
+  * are strings, checked by Trino. Unset options use the server default.
+ **/
+namespace iceberg {
+
+using Table = std::vector<std::string>;     // name parts, as for Client::insert()
+
+struct OptimizeOptions {
+    std::optional<std::string>  fileSizeThreshold;   // e.g. "128MB"
+    std::string                 where;               // partition-column filter, trusted SQL
+};
+
+struct AddFilesOptions {
+    std::optional<std::string>  recursiveDirectory;  // "true", "false" or "fail"
+};
+
+struct AddFilesFromTableOptions {
+    std::map<std::string, std::string>  partitionFilter;     // partition column -> value; empty: all
+    std::optional<std::string>          recursiveDirectory;  // "true", "false" or "fail"
+};
+
+ProcedureResult  optimize           ( Client & client, const Table & table,
+                                      const OptimizeOptions & options = {} );
+ProcedureResult  optimizeManifests  ( Client & client, const Table & table );
+ProcedureResult  dropExtendedStats  ( Client & client, const Table & table );
+ProcedureResult  rollbackToSnapshot ( Client & client, const Table & table, int64_t snapshotId );
+ProcedureResult  expireSnapshots    ( Client & client, const Table & table,
+                                      const std::optional<std::string> & retentionThreshold = std::nullopt );
+ProcedureResult  removeOrphanFiles  ( Client & client, const Table & table,
+                                      const std::optional<std::string> & retentionThreshold = std::nullopt );
+ProcedureResult  addFiles           ( Client & client, const Table & table,
+                                      const std::string     & location,
+                                      const std::string     & format,
+                                      const AddFilesOptions & options = {} );
+ProcedureResult  addFilesFromTable  ( Client & client, const Table & table,
+                                      const std::string              & sourceSchema,
+                                      const std::string              & sourceTable,
+                                      const AddFilesFromTableOptions & options = {} );
+
+/** Lower (or raise) the minimum retention that expireSnapshots() and
+  * removeOrphanFiles() accept, for later statements on `client`.
+  * `catalog` empty: the client's current catalog.
+ **/
+void  setMinRetention   ( Client & client, const std::string & duration,
+                          const std::string & catalog = "" );
+void  resetMinRetention ( Client & client, const std::string & catalog = "" );
+
+} // namespace iceberg
 
 } // namespace trino
