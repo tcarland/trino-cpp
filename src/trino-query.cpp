@@ -240,7 +240,7 @@ QueryResult::columnIndex ( const std::string & name ) const
 
 // ── Client ────────────────────────────────────────────────────────────────────
 
-const std::string Client::Version = "0.5.1";
+const std::string Client::Version = "0.6.1";
 
 /**
   * @param uri      Base URI of the Trino coordinator, e.g. "http://host:8080".
@@ -272,7 +272,7 @@ Client::Client ( std::string uri,    std::string catalog,
 
 Client::~Client() = default;
 
-Client::Client ( Client && ) noexcept              = default;
+Client::Client ( Client && ) noexcept             = default;
 Client & Client::operator= ( Client && ) noexcept = default;
 
 
