@@ -265,7 +265,7 @@ QueryResult::columnIndex ( const std::string & name ) const
 
 // ── Client ────────────────────────────────────────────────────────────────────
 
-const std::string Client::Version = "0.5.0";
+const std::string Client::Version = "0.5.1";
 
 /**
   * @param uri      Base URI of the Trino coordinator, e.g. "http://host:8080".
@@ -732,14 +732,14 @@ Client::selectAll ( std::initializer_list<std::string> nameParts, std::optional<
 
 
 /**
-     * Execute an arbitrary SQL query and return the raw response pages.
-     *
-     * @param sql    SQL query string to execute.
-     * @return       Raw JSON array where each element is one Trino response page.
-     * @throws QueryException    if Trino reports that the query failed.
-     * @throws ProtocolException if a response can't be understood.
-     * @throws TrinoException    on transport or HTTP failure.
-     */
+  * Execute an arbitrary SQL query and return the raw response pages.
+  *
+  * @param sql    SQL query string to execute.
+  * @return       Raw JSON array where each element is one Trino response page.
+  * @throws QueryException    if Trino reports that the query failed.
+  * @throws ProtocolException if a response can't be understood.
+  * @throws TrinoException    on transport or HTTP failure.
+ **/
 std::string
 Client::select ( const std::string & sql )
 {

@@ -522,10 +522,6 @@ ProcedureResult  addFilesFromTable  ( Client & client, const Table & table,
                                       const std::string              & sourceTable,
                                       const AddFilesFromTableOptions & options = {} );
 
-/** Lower (or raise) the minimum retention that expireSnapshots() and
-  * removeOrphanFiles() accept, for later statements on `client`.
-  * `catalog` empty: the client's current catalog.
- **/
 void  setMinRetention   ( Client & client, const std::string & duration,
                           const std::string & catalog = "" );
 void  resetMinRetention ( Client & client, const std::string & catalog = "" );
