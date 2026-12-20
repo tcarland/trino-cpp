@@ -1,9 +1,9 @@
 /*  Integration tests against a real Trino coordinator (opt-in).
  *
  *  Covers the real-server checklists in docs/design-structured-results.md §7,
- *  docs/design-execute.md §7 and docs/design-prepared-statements.md §7, and
- *  logs what the server sends for each statement type (the "verify" rows in
- *  design-execute.md §3).
+ *  docs/design-execute.md §7, docs/design-prepared-statements.md §7 and
+ *  docs/design-bulk-insert.md §7, and logs what the server sends for each
+ *  statement type (the "verify" rows in design-execute.md §3).
  *
  *  Environment:
  *    TRINO_URI            coordinator base URI (required; exit 77 = skipped if unset)
@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -34,7 +35,12 @@
 
 using trino::Client;
 using trino::ExecuteResult;
+using trino::InsertException;
+using trino::InsertOptions;
+using trino::InsertResult;
 using trino::Param;
+using trino::Params;
+using trino::ProcedureResult;
 using trino::ProtocolException;
 using trino::QueryException;
 using trino::QueryResult;
@@ -680,6 +686,478 @@ testSelectAll ( Client & client, const std::string & catalog,
 }
 
 
+// ── Item 4: bulk insert and table maintenance ───────────────────────────────
+
+using Name = std::vector<std::string>;
+
+
+/** First value of the first row as an integer (e.g. SELECT count(*)); -1
+  * if there is none.
+ **/
+static int64_t
+scalar ( Client & client, const std::string & sql, const Params & params = {} )
+{
+    QueryResult res = client.query(sql, params);
+    if ( res.rows.empty() || res.rows[0].empty() || res.rows[0][0].isNull() )
+        return -1;
+    return res.rows[0][0].asInt64();
+}
+
+
+/** The quoted name of an Iceberg metadata table: "c"."s"."t$files". **/
+static std::string
+metaTable ( const Name & table, const std::string & suffix )
+{
+    Name parts = table;
+    parts.back() += suffix;
+    return trino::quoteIdentifier(parts);
+}
+
+
+/** Runs fn, expecting an InsertException. Returns it (nullopt if none). **/
+template <typename Fn>
+static std::optional<InsertException>
+catchInsertError ( const std::string & label, Fn fn )
+{
+    try {
+        fn();
+        std::cout << "  " << label << ": no exception\n";
+    }
+    catch ( const InsertException & ex ) {
+        std::cout << "  " << label << ": " << ex.what() << "\n"
+                  << "    rowsInserted=" << ex.rowsInserted() << " failedRow=" << ex.failedRow()
+                  << " failedCount=" << ex.failedCount() << " row=" << ex.row()
+                  << " outcomeUnknown=" << ex.outcomeUnknown() << "\n";
+        return ex;
+    }
+    catch ( const std::exception & ex ) {
+        std::cout << "  " << label << ": other exception: " << ex.what() << "\n";
+    }
+    return std::nullopt;
+}
+
+
+static void
+logProcedure ( const std::string & label, const ProcedureResult & pr )
+{
+    std::cout << "  " << label << ": updateType=" << pr.result.updateType.value_or("(none)")
+              << " rows=" << pr.result.rows.size();
+    for ( const auto & m : pr.metrics )
+        std::cout << " " << m.first << "=" << m.second;
+    std::cout << "\n";
+}
+
+
+static int64_t
+metric ( const ProcedureResult & pr, const std::string & name )
+{
+    auto it = pr.metrics.find(name);
+    return it == pr.metrics.end() ? -1 : it->second;
+}
+
+
+static void
+testInsertBulk ( Client & client, const Name & table )
+{
+    const std::string q = trino::quoteIdentifier(table);
+    std::cout << "[insert] 25,000 rows, default batch size, table " << q << "\n";
+
+    client.execute("CREATE TABLE " + q + " (id bigint, name varchar, grp integer)");
+
+    std::vector<Params> rows;
+    rows.reserve(25000);
+    for ( int i = 0; i < 25000; ++i )
+        rows.push_back({ i, "n" + std::to_string(i), i % 7 });
+
+    std::vector<int64_t> progress;
+    InsertOptions        opt;                 // maxRows 10,000
+    opt.onBatch = [&progress] ( const InsertResult & r ) { progress.push_back(r.rows); };
+
+    auto         start = std::chrono::steady_clock::now();
+    InsertResult r     = client.insert(table, { "id", "name", "grp" }, rows, opt);
+    double       secs  = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+
+    std::cout << "  inserted " << r.rows << " rows in " << r.statements << " statements, "
+              << secs << " s (" << static_cast<int64_t>(r.rows / secs) << " rows/s)\n";
+    CHECK(r.rows == 25000);
+    CHECK(r.statements == 3);
+    CHECK(r.queryIds.size() == 3);
+    CHECK(( progress == std::vector<int64_t>{ 10000, 20000, 25000 } ));
+
+    QueryResult qr = client.query("SELECT count(*), sum(id), count(DISTINCT name), sum(grp) FROM " + q);
+    CHECK(qr.rows.size() == 1);
+    if ( qr.rows.size() == 1 ) {
+        CHECK(qr.rows[0][0].asInt64() == 25000);
+        CHECK(qr.rows[0][1].asInt64() == 312487500);         // 0 + ... + 24999
+        CHECK(qr.rows[0][2].asInt64() == 25000);
+        CHECK(qr.rows[0][3].asInt64() == 74994);             // sum of i % 7
+    }
+}
+
+
+static void
+testInsertKinds ( Client & client, const Name & table )
+{
+    const std::string q = trino::quoteIdentifier(table);
+    std::cout << "[insert] every Param kind, table " << q << "\n";
+
+    client.execute("CREATE TABLE " + q + " (id bigint, b boolean, i integer, x double, r real, "
+                   "dec decimal(12, 2), d date, t time(6), ts timestamp(6), "
+                   "tz timestamp(6) with time zone, bin varbinary, u uuid, s varchar)");
+
+    const std::string text = "it's \xC3\xA9\xE2\x98\x83\xF0\x9F\x98\x80\nline 2";
+    const std::string uuid = "12151fd2-7586-11e9-8f9e-2a86e4085a59";
+
+    std::vector<Params> rows = {
+        { 1, true, 7, 1.5, 2.5f, Param::decimal("1234.56"), Param::date("2026-01-02"),
+          Param::time("03:04:05.123456"), Param::timestamp("2026-01-02 03:04:05.123456"),
+          Param::timestamp("2026-01-02 03:04:05.123456 UTC"),
+          Param::varbinary(std::string("A\0\xFF", 3)), Param::typed("uuid", uuid), text },
+        { 2, nullptr, std::optional<int>(), nullptr, nullptr, nullptr, nullptr,
+          nullptr, nullptr, nullptr, nullptr, nullptr, std::nullopt },
+        { 3u, false, -2147483647 - 1, std::numeric_limits<double>::quiet_NaN(),
+          -std::numeric_limits<float>::infinity(), Param::decimal("-0.01"), nullptr,
+          nullptr, nullptr, nullptr, Param::varbinary(""), nullptr, "" },
+    };
+
+    InsertResult r = client.insert(table, {}, rows);
+    CHECK(r.rows == 3);
+    CHECK(r.statements == 1);
+
+    CHECK(scalar(client, "SELECT count(*) FROM " + q + " WHERE id = 1 AND b AND i = 7 AND x = 1.5e0 "
+                 "AND r = REAL '2.5' AND dec = DECIMAL '1234.56' AND d = DATE '2026-01-02' "
+                 "AND t = TIME '03:04:05.123456' AND ts = TIMESTAMP '2026-01-02 03:04:05.123456' "
+                 "AND tz = TIMESTAMP '2026-01-02 03:04:05.123456 UTC' AND bin = X'4100FF' "
+                 "AND u = CAST(? AS uuid) AND s = ?", { uuid, text }) == 1);
+    CHECK(scalar(client, "SELECT count(*) FROM " + q + " WHERE id = 2 AND b IS NULL AND i IS NULL "
+                 "AND x IS NULL AND r IS NULL AND dec IS NULL AND d IS NULL AND t IS NULL "
+                 "AND ts IS NULL AND tz IS NULL AND bin IS NULL AND u IS NULL AND s IS NULL") == 1);
+    CHECK(scalar(client, "SELECT count(*) FROM " + q + " WHERE id = 3 AND NOT b "
+                 "AND i = -2147483648 AND is_nan(x) AND r = -infinity() "
+                 "AND dec = DECIMAL '-0.01' AND length(bin) = 0 AND s = ''") == 1);
+}
+
+
+static void
+testInsertUtf16 ( Client & client, const Name & table )
+{
+    const std::string q = trino::quoteIdentifier(table);
+    std::cout << "[insert] RowSource, multi-byte text and statement size, table " << q << "\n";
+
+    client.execute("CREATE TABLE " + q + " (id bigint, s varchar)");
+
+    // Small maxChars: split by size, not row count.
+    int          n = 0;
+    InsertOptions small;
+    small.maxChars = 500;
+    InsertResult r = client.insert(table, { "id", "s" }, [&n] ( Params & row ) {
+        if ( n == 50 )
+            return false;
+        row = { n, "\xC3\xA9\xE2\x98\x83\xF0\x9F\x98\x80 " + std::to_string(n) };
+        ++n;
+        return true;
+    }, small);
+    std::cout << "  maxChars 500: " << r.rows << " rows in " << r.statements << " statements\n";
+    CHECK(r.rows == 50);
+    CHECK(r.statements >= 3);
+    CHECK(r.queryIds.size() == r.statements);
+
+    // Default maxChars (Trino's 1,000,000 limit) with emoji, which count
+    // as 2 UTF-16 units: ~2000 units per row, so two statements, the first
+    // close to the limit. Counting code points instead would exceed it.
+    std::string big;
+    for ( int i = 0; i < 990; ++i )
+        big += "\xF0\x9F\x98\x80";
+    big += "\xC3\xA9\xE2\x98\x83";                              // 992 code points
+
+    n = 0;
+    r = client.insert(table, { "id", "s" }, [&n, &big] ( Params & row ) {
+        if ( n == 600 )
+            return false;
+        row = { 1000 + n, big };
+        ++n;
+        return true;
+    });
+    std::cout << "  default maxChars: " << r.rows << " rows in " << r.statements << " statements\n";
+    CHECK(r.rows == 600);
+    CHECK(r.statements == 2);
+
+    CHECK(scalar(client, "SELECT count(*) FROM " + q) == 650);
+    CHECK(scalar(client, "SELECT sum(length(s)) FROM " + q + " WHERE id >= 1000") == 600 * 992);
+    CHECK(scalar(client, "SELECT count(*) FROM " + q + " WHERE id >= 1000 AND s = ?", { big }) == 600);
+    CHECK(scalar(client, "SELECT count(*) FROM " + q + " WHERE id = 7 AND s = ?",
+                 { "\xC3\xA9\xE2\x98\x83\xF0\x9F\x98\x80 7" }) == 1);
+}
+
+
+static void
+testInsertErrors ( Client & client, const Name & table, const Name & missing )
+{
+    const std::string q = trino::quoteIdentifier(table);
+    std::cout << "[insert] failures and resume, table " << q << "\n";
+
+    client.execute("CREATE TABLE " + q + " (id bigint, name varchar, d date)");
+
+    // A bad literal in the second statement; names span two lines.
+    std::vector<Params> rows;
+    for ( int i = 0; i < 25; ++i )
+        rows.push_back({ i, "n\n" + std::to_string(i),
+                         Param::date(i == 13 ? "2026-13-45" : "2026-01-02") });
+
+    InsertOptions opt;
+    opt.maxRows = 10;
+
+    auto ex = catchInsertError("bad DATE in row 13", [&] {
+        client.insert(table, { "id", "name", "d" }, rows, opt);
+    });
+    CHECK(ex.has_value());
+    if ( ex )
+    {
+        CHECK(ex->rowsInserted() == 10);
+        CHECK(ex->result().statements == 1);
+        CHECK(ex->result().queryIds.size() == 1);
+        CHECK(ex->failedRow() == 10);
+        CHECK(ex->failedCount() == 10);
+        CHECK(ex->row() == 13);
+        CHECK(! ex->outcomeUnknown());
+        CHECK(ex->queryError() && ex->queryError()->errorName() == "INVALID_LITERAL");
+        CHECK(scalar(client, "SELECT count(*) FROM " + q) == 10);
+
+        // Resume from rowsInserted() after fixing the row.
+        rows[13][2] = Param::date("2026-01-03");
+        std::vector<Params> rest(rows.begin() + ex->rowsInserted(), rows.end());
+        InsertResult r = client.insert(table, { "id", "name", "d" }, rest, opt);
+        CHECK(r.rows == 15);
+        CHECK(r.statements == 2);
+        CHECK(scalar(client, "SELECT count(*) FROM " + q) == 25);
+        CHECK(scalar(client, "SELECT sum(id) FROM " + q) == 300);
+    }
+
+    // TYPE_MISMATCH (a string into a date column) has no row.
+    ex = catchInsertError("varchar into date", [&] {
+        client.insert(table, { "id", "name", "d" }, { { 100, "x", "2026-01-02" } });
+    });
+    CHECK(ex.has_value());
+    if ( ex )
+    {
+        CHECK(ex->queryError() && ex->queryError()->errorName() == "TYPE_MISMATCH");
+        CHECK(ex->row() == -1);
+        CHECK(ex->rowsInserted() == 0);
+        CHECK(ex->failedCount() == 1);
+    }
+
+    // Missing table.
+    ex = catchInsertError("missing table", [&] {
+        client.insert(missing, { "id" }, { { 1 }, { 2 } });
+    });
+    CHECK(ex.has_value());
+    if ( ex )
+    {
+        CHECK(ex->queryError() && ex->queryError()->errorName() == "TABLE_NOT_FOUND");
+        CHECK(ex->rowsInserted() == 0);
+        CHECK(ex->failedCount() == 2);
+        CHECK(! ex->outcomeUnknown());
+    }
+
+    // A RowSource row of the wrong width: earlier batches stay committed,
+    // the queued row is not sent.
+    int n = 0;
+    opt.maxRows = 2;
+    ex = catchInsertError("RowSource width", [&] {
+        client.insert(table, { "id", "name", "d" }, [&n] ( Params & row ) {
+            if ( n < 5 )
+                row = { 400 + n, "w", nullptr };
+            else
+                row = { 400 + n, "w" };
+            ++n;
+            return true;
+        }, opt);
+    });
+    CHECK(ex.has_value());
+    if ( ex )
+    {
+        CHECK(ex->rowsInserted() == 4);
+        CHECK(ex->result().statements == 2);
+        CHECK(ex->row() == 5);
+        CHECK(ex->failedCount() == 0);
+        CHECK(! ex->queryError());
+    }
+    CHECK(scalar(client, "SELECT count(*) FROM " + q + " WHERE id >= 400") == 4);
+
+    // A column subset in another order; the rest get NULL.
+    InsertResult r = client.insert(table, { "name", "id" }, { { "sub1", 200 }, { "sub2", 201 } });
+    CHECK(r.rows == 2);
+    CHECK(scalar(client, "SELECT count(*) FROM " + q + " WHERE id IN (200, 201) "
+                 "AND name LIKE 'sub%' AND d IS NULL") == 2);
+
+    // No column list: every column, in table order.
+    r = client.insert(table, {}, { { 300, "all", Param::date("2026-03-04") } });
+    CHECK(r.rows == 1);
+    CHECK(scalar(client, "SELECT count(*) FROM " + q + " WHERE id = 300 AND name = 'all' "
+                 "AND d = DATE '2026-03-04'") == 1);
+}
+
+
+static void
+testInsertMixedCase ( Client & client, const Name & table )
+{
+    const std::string q = trino::quoteIdentifier(table);
+    std::cout << "[insert] mixed-case name parts, table " << q << "\n";
+
+    // Created by testSelectAll() with one row.
+    InsertResult r = client.insert(table, { "id", "name" }, { { 2, "m2" }, { 3, "m3" } });
+    CHECK(r.rows == 2);
+    CHECK(scalar(client, "SELECT count(*) FROM " + q) == 3);
+}
+
+
+static void
+testMaintenance ( Client & client, const Name & table, const Name & utable,
+                  const Name & missing )
+{
+    namespace ice = trino::iceberg;
+
+    const std::string q = trino::quoteIdentifier(table);
+    std::cout << "[maintenance] Iceberg table procedures, table " << q << "\n";
+
+    client.execute("CREATE TABLE " + q + " (id bigint, part varchar) "
+                   "WITH (partitioning = ARRAY['part'])");
+
+    // Five statements: five snapshots, two data files each.
+    std::vector<Params> rows;
+    for ( int i = 0; i < 50; ++i )
+        rows.push_back({ i, i % 2 ? "b" : "a" });
+    InsertOptions opt;
+    opt.maxRows = 10;
+    CHECK(client.insert(table, { "id", "part" }, rows, opt).statements == 5);
+
+    const int64_t files = scalar(client, "SELECT count(*) FROM " + metaTable(table, "$files"));
+    QueryResult   snaps = client.query("SELECT snapshot_id FROM " + metaTable(table, "$snapshots")
+                                       + " ORDER BY committed_at");
+    std::cout << "  after loading: " << files << " data files, " << snaps.rows.size() << " snapshots\n";
+    CHECK(snaps.rows.size() == 6);          // CREATE TABLE + 5 INSERTs
+
+    // optimize: one partition, then the rest.
+    ice::OptimizeOptions oa;
+    oa.where = "part = " + trino::sqlLiteral("a");
+    ProcedureResult pa = ice::optimize(client, table, oa);
+    logProcedure("optimize WHERE part = 'a'", pa);
+    CHECK(pa.result.updateType && *pa.result.updateType == "ALTER TABLE EXECUTE");
+    CHECK(! pa.queryId.empty());
+    CHECK(metric(pa, "rewritten_data_files_count") > 0);
+
+    ProcedureResult pb = ice::optimize(client, table);
+    logProcedure("optimize", pb);
+    CHECK(metric(pa, "rewritten_data_files_count") + metric(pb, "rewritten_data_files_count") == files);
+    CHECK(metric(pb, "added_data_files_count") >= 1);
+    CHECK(metric(pb, "removed_delete_files_count") == 0);
+    CHECK(scalar(client, "SELECT count(*) FROM " + metaTable(table, "$files")) == 2);
+    CHECK(scalar(client, "SELECT count(*) FROM " + q) == 50);
+
+    std::string err = expectQueryError("optimize WHERE on a non-partition column", [&] {
+        ice::OptimizeOptions o;
+        o.where = "id > 2";
+        ice::optimize(client, table, o);
+    });
+    CHECK(err == "GENERIC_INTERNAL_ERROR");
+
+    err = expectQueryError("optimize file_size_threshold 'abc'", [&] {
+        ice::OptimizeOptions o;
+        o.fileSizeThreshold = "abc";
+        ice::optimize(client, table, o);
+    });
+    CHECK(err == "INVALID_PROCEDURE_ARGUMENT");
+
+    // optimize_manifests: one manifest left.
+    ProcedureResult pm = ice::optimizeManifests(client, table);
+    logProcedure("optimizeManifests", pm);
+    CHECK(metric(pm, "rewritten_manifests_count") >= 1);
+    CHECK(metric(pm, "added_manifests_count") == 1);
+    CHECK(pm.metrics.count("kept_manifests_count") == 1);
+    CHECK(pm.metrics.count("processed_manifest_entries_count") == 1);
+    CHECK(scalar(client, "SELECT count(*) FROM " + metaTable(table, "$manifests")) == 1);
+
+    ProcedureResult ps = ice::dropExtendedStats(client, table);
+    logProcedure("dropExtendedStats", ps);
+    CHECK(ps.metrics.count("removed_statistics_count") == 1);
+
+    ProcedureResult po = ice::removeOrphanFiles(client, table);
+    logProcedure("removeOrphanFiles", po);
+    for ( const char * m : { "processed_manifests_count", "active_files_count",
+                             "scanned_files_count", "deleted_files_count", "deleted_bytes" } )
+        CHECK(po.metrics.count(m) == 1);
+
+    // rollback_to_snapshot: back to the first INSERT (10 rows).
+    if ( snaps.rows.size() >= 2 )
+    {
+        ProcedureResult pr = ice::rollbackToSnapshot(client, table, snaps.rows[1][0].asInt64());
+        logProcedure("rollbackToSnapshot", pr);
+        CHECK(pr.metrics.empty());
+        CHECK(scalar(client, "SELECT count(*) FROM " + q) == 10);
+    }
+    err = expectQueryError("rollbackToSnapshot unknown id", [&] {
+        ice::rollbackToSnapshot(client, table, 12345);
+    });
+    CHECK(err == "GENERIC_INTERNAL_ERROR");
+
+    // expire_snapshots: rejected below the minimum retention until it is lowered.
+    err = expectQueryError("expireSnapshots 0s", [&] {
+        ice::expireSnapshots(client, table, std::string("0s"));
+    });
+    CHECK(err == "INVALID_PROCEDURE_ARGUMENT");
+
+    ice::setMinRetention(client, "0s");
+    ProcedureResult pe = ice::expireSnapshots(client, table, std::string("0s"));
+    logProcedure("expireSnapshots 0s (min retention 0s)", pe);
+    CHECK(pe.result.updateType && *pe.result.updateType == "ALTER TABLE EXECUTE");
+    CHECK(scalar(client, "SELECT count(*) FROM " + metaTable(table, "$snapshots")) == 1);
+    CHECK(scalar(client, "SELECT count(*) FROM " + q) == 10);
+
+    po = ice::removeOrphanFiles(client, table, std::string("0s"));
+    logProcedure("removeOrphanFiles 0s", po);
+    CHECK(metric(po, "deleted_files_count") > 0);
+
+    ice::resetMinRetention(client);
+    CHECK(client.sessionProperties().count(client.catalog() + ".expire_snapshots_min_retention") == 0);
+    err = expectQueryError("expireSnapshots 0s after reset", [&] {
+        ice::expireSnapshots(client, table, std::string("0s"));
+    });
+    CHECK(err == "INVALID_PROCEDURE_ARGUMENT");
+
+    // add_files / add_files_from_table: argument handling only (no files
+    // or Hive table to import on the test server).
+    err = expectQueryError("addFiles on a partitioned table", [&] {
+        ice::addFiles(client, table, "s3://trinocpp-nonexistent-bucket/none", "PARQUET");
+    });
+    CHECK(err == "INVALID_PROCEDURE_ARGUMENT");
+
+    client.execute("CREATE TABLE " + trino::quoteIdentifier(utable) + " (id bigint)");
+    err = expectQueryError("addFiles missing location", [&] {
+        ice::addFiles(client, utable, "s3://trinocpp-nonexistent-bucket/none", "PARQUET",
+                      { std::string("fail") });
+    });
+    CHECK(err == "ICEBERG_COMMIT_ERROR");
+
+    err = expectQueryError("addFilesFromTable missing source", [&] {
+        ice::AddFilesFromTableOptions o;
+        o.partitionFilter    = { { "p", "x" } };
+        o.recursiveDirectory = "fail";
+        ice::addFilesFromTable(client, utable, missing[1], missing[2], o);
+    });
+    CHECK(err == "NOT_FOUND");
+
+    err = expectQueryError("unknown procedure", [&] {
+        client.executeTableProcedure(table, "no_such_proc");
+    });
+    CHECK(err == "PROCEDURE_NOT_FOUND");
+
+    err = expectQueryError("procedure on a missing table", [&] {
+        ice::optimize(client, missing);
+    });
+    CHECK(err == "TABLE_NOT_FOUND");
+}
+
+
 int
 main ( )
 {
@@ -724,6 +1202,16 @@ main ( )
         testParamWrites(client, t + "_p");
         testPrepared(client);
         testSelectAll(client, catalog, schema, mixed);
+
+        auto name = [&] ( const std::string & suffix ) {
+            return Name{ catalog, schema, base + suffix };
+        };
+        testInsertBulk(client, name("_ins"));
+        testInsertKinds(client, name("_kinds"));
+        testInsertUtf16(client, name("_utf"));
+        testInsertErrors(client, name("_f"), name("_nosuch"));
+        testInsertMixedCase(client, { catalog, schema, mixed });
+        testMaintenance(client, name("_m"), name("_u"), name("_nosuch"));
     }
     catch ( const std::exception & ex ) {
         ++g_failures;
@@ -736,6 +1224,8 @@ main ( )
         cleanup.execute("DROP TABLE IF EXISTS " + t + "_ctas");
         cleanup.execute("DROP TABLE IF EXISTS " + t);
         cleanup.execute("DROP TABLE IF EXISTS " + t + "_p");
+        for ( const char * suffix : { "_ins", "_kinds", "_utf", "_f", "_m", "_u" } )
+            cleanup.execute("DROP TABLE IF EXISTS " + t + suffix);
         cleanup.execute("DROP TABLE IF EXISTS "
                         + trino::quoteIdentifier({ catalog, schema, mixed }));
     }

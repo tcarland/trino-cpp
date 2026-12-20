@@ -183,8 +183,8 @@ The Iceberg table procedures on Trino 484 are therefore `optimize`,
 `optimize_manifests`, `drop_extended_stats`, `rollback_to_snapshot`,
 `expire_snapshots`, `remove_orphan_files`, `add_files` and
 `add_files_from_table`. The success path of the two `add_files`
-procedures needs data files or a Hive table to import; step 4 tests it if
-the test server allows that.
+procedures needs data files or a Hive table to import. The test server
+has neither, so the integration test covers only their error paths.
 
 ## 4. Approach
 
@@ -671,7 +671,9 @@ Param  varcharMapParam ( const std::map<std::string, std::string> & m );   // MA
   - `iceberg::addFiles()` / `addFilesFromTable()`: argument errors
     (`ICEBERG_COMMIT_ERROR` for a missing location, `NOT_FOUND` for a
     missing source table) show the arguments are accepted; the success
-    path only if the test server has a usable Hive table or location;
+    path is not tested (no Hive table or importable location on the test
+    server); `addFiles()` on a partitioned table gives
+    `INVALID_PROCEDURE_ARGUMENT`;
   - `optimize` with a `where` on a partition column of a partitioned
     table;
   - a bad `fileSizeThreshold` gives `INVALID_PROCEDURE_ARGUMENT`;
@@ -679,6 +681,14 @@ Param  varcharMapParam ( const std::map<std::string, std::string> & m );   // MA
 
 **Hygiene:** warning-free with `-Wall -Wextra`; unit and integration tests
 under ASan/UBSan.
+
+**Results (Trino 484):** 624/624 unit and 270/270 integration checks
+pass. 25,000 rows load in 3 statements in about 4.4 s (about 5,700
+rows/s). 600 emoji rows at the default `maxChars` split into 2
+statements. Two `optimize` calls (`WHERE part = 'a'`, then the rest)
+rewrite 5 + 5 of the 10 files into 2. `remove_orphan_files` at `0s`,
+after `expire_snapshots`, deletes the 7 files those snapshots left
+behind.
 
 ## 8. Rollout
 
