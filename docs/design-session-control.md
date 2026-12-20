@@ -460,6 +460,21 @@ detail::HttpResponse  request ( Method method, const std::string & url,
   on the server.
 - The source is `trinoquery`.
 
+As built (step 5):
+- `--timeout` takes seconds, fractions allowed (`1.5`), rounded up to
+  whole milliseconds. Zero, negative, non-numeric, `inf`/`nan` and more
+  than 10^6 s are rejected with exit status 1.
+- The `SIGINT` handler is installed only while the `Client` exists
+  (`CancelOnInterrupt`), and it reaches the client through a lock-free
+  `std::atomic<Client*>`. It is one-shot (`SA_RESETHAND`), so a second
+  Ctrl-C ends the process at once if the cancel itself is slow.
+- `Query cancelled (query <id>)` exits 130. A timeout prints
+  `Query timed out (query <id>)` and exits 1. Either one adds
+  `; it may have completed on the server` when `confirmed()` is false.
+- Live check: Ctrl-C at 0.3, 1 and 3 s exited 130 within about 50 ms;
+  `-t 1.5` stopped at 1531 ms; `system.runtime.queries` showed source
+  `trinoquery` and `FAILED USER_CANCELED` for each.
+
 ## 6. Compatibility
 
 - **Source compatible.** The constructor gains a defaulted parameter;

@@ -2,11 +2,15 @@
 
 extern "C" {
 #include <getopt.h>
+#include <signal.h>
 #include <string.h>
 #include <unistd.h>
 }
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -21,21 +25,91 @@ static void
 usage ( const char * prog )
 {
     std::cerr
-        << "Usage: " << prog << " [-u:U:P:j] <catalog> <schema> <table> [limit]\n"
-        << "       " << prog << " [-u:U:P:j] -q <query> <catalog> <schema>\n"
-        << "  -h | --help           :  Show usage info and exit. \n"
-        << "  -u | --uri    <uri>   :  Trino coordinator base URI  (e.g. http://localhost:8080)\n"
-        << "  -U | --user   <name>  :  Username for basic authentication. Default: trino\n"
-        << "  -P | --pwfile <file>  :  Path to file containing the password. Default: .trino_password\n"
-        << "  -q | --query  <stmt>  :  Execute custom SQL query instead of SELECT * FROM <table>\n"
-        << "  -j | --json           :  Print the raw Trino response pages instead of a table\n"
-        << "   catalog              :  Trino catalog name\n"
-        << "   schema               :  Trino schema / database name\n"
-        << "   table                :  Table to query (SELECT * FROM <table>)\n"
-        << "   limit                :  Optional maximum number of rows to return\n";
+        << "Usage: " << prog << " [-u:U:P:t:j] <catalog> <schema> <table> [limit]\n"
+        << "       " << prog << " [-u:U:P:t:j] -q <query> <catalog> <schema>\n"
+        << "  -h | --help              :  Show usage info and exit. \n"
+        << "  -u | --uri     <uri>     :  Trino coordinator base URI  (e.g. http://localhost:8080)\n"
+        << "  -U | --user    <name>    :  Username for basic authentication. Default: trino\n"
+        << "  -P | --pwfile  <file>    :  Path to file containing the password. Default: .trino_password\n"
+        << "  -q | --query   <stmt>    :  Execute custom SQL query instead of SELECT * FROM <table>\n"
+        << "  -t | --timeout <seconds> :  Cancel the query if it runs longer than this. Default: none\n"
+        << "  -j | --json              :  Print the raw Trino response pages instead of a table\n"
+        << "   catalog                 :  Trino catalog name\n"
+        << "   schema                  :  Trino schema / database name\n"
+        << "   table                   :  Table to query (SELECT * FROM <table>)\n"
+        << "   limit                   :  Optional maximum number of rows to return\n"
+        << "  Ctrl-C cancels the running query on the server (exit status 130).\n";
 }
 
 static int maxstrlen = 1024;
+
+
+// ── Ctrl-C ──────────────────────────────────────────────────────────────────────────
+
+// The client SIGINT cancels; null outside the query. Client::cancel() is
+// async-signal-safe, and so is loading a lock-free atomic.
+static std::atomic<trino::Client *>  g_client { nullptr };
+
+static_assert(std::atomic<trino::Client *>::is_always_lock_free,
+              "the SIGINT handler needs a lock-free pointer");
+
+static void
+onInterrupt ( int )
+{
+    if ( trino::Client * client = g_client.load() )
+        client->cancel();
+}
+
+
+/** Route SIGINT to `client` while in scope. The handler is one-shot
+  * (SA_RESETHAND): a second Ctrl-C ends the process at once, in case the
+  * cancel itself is slow.
+ **/
+class CancelOnInterrupt {
+public:
+    explicit CancelOnInterrupt ( trino::Client & client )
+    {
+        g_client = &client;
+
+        struct sigaction sa {};
+        sa.sa_handler = onInterrupt;
+        sa.sa_flags   = SA_RESETHAND;
+        sigemptyset(&sa.sa_mask);
+        ::sigaction(SIGINT, &sa, &previous_);
+    }
+
+    ~CancelOnInterrupt()
+    {
+        ::sigaction(SIGINT, &previous_, nullptr);
+        g_client = nullptr;
+    }
+
+    CancelOnInterrupt ( const CancelOnInterrupt & )             = delete;
+    CancelOnInterrupt & operator= ( const CancelOnInterrupt & ) = delete;
+
+private:
+    struct sigaction  previous_ {};
+};
+
+
+/** Parse a positive number of seconds (fractions allowed) for --timeout. **/
+static std::optional<std::chrono::milliseconds>
+parseTimeout ( const std::string & text )
+{
+    try {
+        size_t       used    = 0;
+        const double seconds = std::stod(text, &used);
+
+        // Up to about 11 days, so the milliseconds can't overflow.
+        if ( used != text.size() || ! std::isfinite(seconds) || seconds <= 0 || seconds > 1e6 )
+            return std::nullopt;
+
+        const auto ms = std::chrono::milliseconds(static_cast<long long>(std::ceil(seconds * 1000)));
+        return ms;
+    } catch ( const std::exception & ) {
+        return std::nullopt;
+    }
+}
 
 
 static std::string
@@ -109,6 +183,7 @@ main ( int argc, char * argv[] )
     char  *userstr  = nullptr;
     char  *pwfile   = nullptr;
     char  *querystr = nullptr;
+    char  *timeoutstr = nullptr;
     bool   rawJson  = false;
     
     std::string uri;
@@ -122,11 +197,12 @@ main ( int argc, char * argv[] )
                                       {"user",   required_argument, 0, 'U'},
                                       {"pwfile", required_argument, 0, 'P'},
                                       {"query",  required_argument, 0, 'q'},
+                                      {"timeout", required_argument, 0, 't'},
                                       {"json",   no_argument, 0, 'j'},
                                       {0,0,0,0}
                                     };
 
-    while ( (optChar = ::getopt_long(argc, argv, "hu:U:P:q:j", l_opts, &optindx)) != -1 ) {
+    while ( (optChar = ::getopt_long(argc, argv, "hu:U:P:q:t:j", l_opts, &optindx)) != -1 ) {
         switch ( optChar ) {
             case 'u':
                 uristr  = ::strdup(optarg);
@@ -140,6 +216,9 @@ main ( int argc, char * argv[] )
             case 'q':
                 querystr = ::strdup(optarg);
                 break;
+            case 't':
+                timeoutstr = ::strdup(optarg);
+                break;
             case 'j':
                 rawJson = true;
                 break;
@@ -152,6 +231,19 @@ main ( int argc, char * argv[] )
     if ( querystr != nullptr && ::strnlen(querystr, maxstrlen) > 0 ) {
         customQuery = querystr;
         ::free(querystr);
+    }
+
+    std::chrono::milliseconds timeout(0);
+    if ( timeoutstr != nullptr ) {
+        const std::string text = timeoutstr;
+        ::free(timeoutstr);
+
+        const auto parsed = parseTimeout(text);
+        if ( ! parsed ) {
+            std::cerr << "Error: invalid timeout '" << text << "': expected a positive number of seconds\n";
+            return EXIT_FAILURE;
+        }
+        timeout = *parsed;
     }
 
     // Check that we have the required positional arguments
@@ -224,7 +316,13 @@ main ( int argc, char * argv[] )
 
     int exitCode = EXIT_SUCCESS;
     try {
-        trino::Client client(uri, catalog, schema, user, password);
+        trino::ClientOptions options;
+        options.source       = "trinoquery";
+        options.queryTimeout = timeout;
+
+        trino::Client     client(uri, catalog, schema, user, password, options);
+        CancelOnInterrupt guard(client);
+
         if ( rawJson ) {
             if ( customQuery.has_value() )
                 std::cout << client.select(*customQuery) << '\n';
@@ -244,6 +342,18 @@ main ( int argc, char * argv[] )
     } catch ( const trino::QueryException & ex ) {
         std::cerr << "Query failed: " << ex.what() << '\n';
         exitCode = EXIT_FAILURE;
+    } catch ( const trino::CancelledException & ex ) {
+        const bool timedOut = ex.reason() == trino::CancelledException::Reason::Timeout;
+
+        std::cerr << ( timedOut ? "Query timed out" : "Query cancelled" );
+        if ( ! ex.queryId().empty() )
+            std::cerr << " (query " << ex.queryId() << ")";
+        if ( ! ex.confirmed() )
+            std::cerr << "; it may have completed on the server";
+        std::cerr << '\n';
+
+        // 128 + SIGINT, as if the signal had ended the process.
+        exitCode = timedOut ? EXIT_FAILURE : 128 + SIGINT;
     } catch ( const trino::TrinoException & ex ) {
         std::cerr << "Trino error: " << ex.what() << '\n';
         exitCode = EXIT_FAILURE;
