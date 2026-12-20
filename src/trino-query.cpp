@@ -438,7 +438,7 @@ Client::submitQuery ( const std::string & sql )
         request.headers.push_back("X-Trino-Prepared-Statement: " + detail::preparedStatementHeader(prepared_));
 
     // Source, tags, time zone, ...: validated by setOptions().
-    for ( auto & header : detail::requestHeaders(options_) )
+    for ( auto & header : detail::requestHeaders(options_, transactionId_) )
         request.headers.push_back(std::move(header));
 
     return detail::send(transport(), request, options_, true, &operations().interrupt);
@@ -475,9 +475,12 @@ Client::fetchNext ( const std::string & nextUri )
   *
   * A trailing ';' is stripped before submitting. Client-state changes the
   * server sends in response headers (USE, SET SESSION, RESET SESSION,
-  * PREPARE, DEALLOCATE PREPARE) are collected over every page and applied
-  * only once the statement has finished successfully; nothing is applied
-  * if it fails or the handler stops early.
+  * PREPARE, DEALLOCATE PREPARE, START TRANSACTION, COMMIT, ROLLBACK) are
+  * collected over every page and applied only once the statement has
+  * finished successfully; nothing is applied if it fails or the handler
+  * stops early. The exception: a failed COMMIT ends the transaction on
+  * the server without saying so (design §3.6), so it clears
+  * transactionId().
   *
   * Leaving while the statement may still run (the handler returns false,
   * or anything throws) cancels it on the server, best effort. cancel() and
@@ -487,9 +490,9 @@ Client::fetchNext ( const std::string & nextUri )
   * the server can't be reached.
   *
   * @throws ProtocolException after a successful statement whose state
-  *         change this client can't apply yet (START TRANSACTION,
-  *         SET ROLE, ...). Supported changes from the same statement are
-  *         still applied.
+  *         change this client can't apply yet (SET ROLE, SET PATH,
+  *         SET AUTHORIZATION, ...). Supported changes from the same
+  *         statement are still applied.
  **/
 void
 Client::runQuery ( const std::string & sql, const Params & params,
@@ -545,6 +548,8 @@ Client::runQuery ( const std::string & sql, const Params & params,
             page = detail::parsePage(response.body, withRows);
         } catch ( const QueryException & ex ) {
             pending.clear();
+            if ( ! transactionId_.empty() && detail::isCommitStatement(sql) )
+                transactionId_.clear();
             if ( wrapped )
                 throw detail::remapImmediateError(ex, sql);
             throw;
@@ -596,6 +601,11 @@ Client::runQuery ( const std::string & sql, const Params & params,
         prepared_.erase(name);
     for ( const auto & stmt : update.addedPrepare )
         prepared_[stmt.first] = stmt.second;
+
+    if ( update.clearTransaction )
+        transactionId_.clear();
+    if ( update.startedTransaction )
+        transactionId_ = *update.startedTransaction;
 
     if ( ! update.unsupported.empty() )
     {

@@ -310,6 +310,22 @@ After any other failure the transaction stays open but aborted, as on the
 server: only `ROLLBACK` works. The header handling moves the two
 transaction headers out of item 2's "unsupported" list.
 
+As built (step 4):
+- `detail::requestHeaders(options, transactionId)` adds
+  `X-Trino-Transaction-Id` last, on the `POST` only.
+- `SessionUpdate` gains `startedTransaction` and `clearTransaction`; the
+  later header wins. A started id that is empty or has control characters
+  is a `ProtocolException`, since it is sent back as a header value.
+- Like the other state changes, the id changes only when the statement
+  succeeds. A failed `COMMIT` is recognized from the SQL by
+  `detail::isCommitStatement()`: its first word, after whitespace and
+  comments, is `COMMIT`. A `COMMIT` that is cancelled or hits a transport
+  error keeps the id, since its outcome is unknown.
+- Live check: START / SELECT / COMMIT; a failing SELECT, then
+  `TRANSACTION_ALREADY_ABORTED` for the next statements and the
+  `COMMIT`, after which the id is cleared and the next statement runs in
+  auto-commit; START / ROLLBACK.
+
 ## 5. Internal Design
 
 ### 5.1 Options

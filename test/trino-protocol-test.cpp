@@ -62,6 +62,7 @@ using trino::detail::applyHeader;
 using trino::detail::applyPage;
 using trino::detail::collectHeaderLine;
 using trino::detail::insertHeader;
+using trino::detail::isCommitStatement;
 using trino::detail::isValidSessionName;
 using trino::detail::isProcedureName;
 using trino::detail::mapImmediateLocation;
@@ -703,17 +704,40 @@ testApplyHeader()
 
     // Unsupported state headers are recorded once each, by canonical name.
     u = sessionFrom({
-        "x-trino-started-transaction-id: abc",
         "X-Trino-Set-Role: hive=ROLE{admin}",
         "X-Trino-Set-Role: system=ALL",
         "X-Trino-Set-Path: a.b",
         "X-Trino-Set-Authorization-User: bob",
-        "X-Trino-Reset-Authorization-User: true",
-        "X-Trino-Clear-Transaction-Id: true" });
-    CHECK(u.unsupported.size() == 6);
-    CHECK(u.unsupported[0] == "X-Trino-Started-Transaction-Id");
-    CHECK(u.unsupported[1] == "X-Trino-Set-Role");
+        "X-Trino-Reset-Authorization-User: true" });
+    CHECK(u.unsupported.size() == 4);
+    CHECK(u.unsupported[0] == "X-Trino-Set-Role");
+    CHECK(u.unsupported[1] == "X-Trino-Set-Path");
     CHECK(! u.empty());
+
+    // Transactions, in any case; the later of start/clear wins.
+    u = sessionFrom({ "x-trino-started-transaction-id: 6b1c-42 " });
+    CHECK(u.startedTransaction && *u.startedTransaction == "6b1c-42");
+    CHECK(! u.clearTransaction);
+    CHECK(u.unsupported.empty());
+    CHECK(! u.empty());
+
+    u = sessionFrom({ "X-TRINO-CLEAR-TRANSACTION-ID: true" });
+    CHECK(! u.startedTransaction);
+    CHECK(u.clearTransaction);
+    CHECK(! u.empty());
+
+    u = sessionFrom({ "x-trino-clear-transaction-id: true", "x-trino-started-transaction-id: t2" });
+    CHECK(u.startedTransaction && *u.startedTransaction == "t2");
+    CHECK(! u.clearTransaction);
+
+    u = sessionFrom({ "x-trino-started-transaction-id: t1", "x-trino-clear-transaction-id: true" });
+    CHECK(! u.startedTransaction);
+    CHECK(u.clearTransaction);
+
+    SessionUpdate badTxn;
+    CHECK_THROWS(ProtocolException, applyHeader(badTxn, "x-trino-started-transaction-id:"));
+    CHECK_THROWS(ProtocolException, applyHeader(badTxn, "x-trino-started-transaction-id: a\x01b"));
+    CHECK_THROWS(ProtocolException, applyHeader(badTxn, std::string("x-trino-started-transaction-id: a") + '\0' + "b"));
 
     // The prepare headers are supported now, not "unsupported".
     u = sessionFrom({ "X-Trino-Added-Prepare: s1=SELECT+1", "X-Trino-Deallocated-Prepare: s2" });
@@ -1641,6 +1665,34 @@ testTableProcedureSql()
 }
 
 
+/** isCommitStatement(): a failed COMMIT clears transactionId(). **/
+static void
+testIsCommitStatement()
+{
+    CHECK(isCommitStatement("COMMIT"));
+    CHECK(isCommitStatement("commit"));
+    CHECK(isCommitStatement("  Commit WORK"));
+    CHECK(isCommitStatement("COMMIT;"));
+    CHECK(isCommitStatement("\n\tCOMMIT\n"));
+    CHECK(isCommitStatement("-- done\nCOMMIT"));
+    CHECK(isCommitStatement("/* a */ /* b */COMMIT"));
+    CHECK(isCommitStatement("COMMIT-- trailing"));
+    CHECK(isCommitStatement("COMMIT/* x */"));
+
+    CHECK(! isCommitStatement(""));
+    CHECK(! isCommitStatement("   "));
+    CHECK(! isCommitStatement("COMMITTED"));
+    CHECK(! isCommitStatement("commit_log"));
+    CHECK(! isCommitStatement("COMMI"));
+    CHECK(! isCommitStatement("ROLLBACK"));
+    CHECK(! isCommitStatement("SELECT 'COMMIT'"));
+    CHECK(! isCommitStatement("-- COMMIT"));
+    CHECK(! isCommitStatement("/* COMMIT */ SELECT 1"));
+    CHECK(! isCommitStatement("/* unterminated COMMIT"));
+    CHECK(! isCommitStatement(std::string("COMMIT") + '\0'));
+}
+
+
 /** queryInfoCancelled(): how a query ended, from GET /v1/query/<id>. **/
 static void
 testQueryInfoCancelled()
@@ -1937,7 +1989,12 @@ testRequestHeaders()
     CHECK(d.source == "trino-cpp");
     CHECK(d.clientTags.empty());
     CHECK(! d.parametricDatetime);
-    CHECK(requestHeaders(d) == Headers({ "X-Trino-Source: trino-cpp" }));
+    CHECK(requestHeaders(d, "") == Headers({ "X-Trino-Source: trino-cpp",
+                                             "X-Trino-Transaction-Id: NONE" }));
+
+    // Inside a transaction: its id.
+    CHECK(requestHeaders(d, "6b1c-42") == Headers({ "X-Trino-Source: trino-cpp",
+                                                    "X-Trino-Transaction-Id: 6b1c-42" }));
 
     // Everything set.
     ClientOptions o;
@@ -1949,19 +2006,20 @@ testRequestHeaders()
     o.language           = "de-DE";
     o.parametricDatetime = true;
     validateOptions(o);
-    CHECK(requestHeaders(o) == Headers({
+    CHECK(requestHeaders(o, "") == Headers({
         "X-Trino-Source: etl",
         "X-Trino-Client-Tags: nightly,a b",
         "X-Trino-Client-Info: {\"job\": 7}",
         "X-Trino-Trace-Token: tok-123",
         "X-Trino-Time-Zone: Asia/Tokyo",
         "X-Trino-Language: de-DE",
-        "X-Trino-Client-Capabilities: PARAMETRIC_DATETIME" }));
+        "X-Trino-Client-Capabilities: PARAMETRIC_DATETIME",
+        "X-Trino-Transaction-Id: NONE" }));
 
-    // An empty source sends nothing at all.
+    // An empty source sends no source; the transaction id is always sent.
     ClientOptions none;
     none.source = "";
-    CHECK(requestHeaders(none).empty());
+    CHECK(requestHeaders(none, "") == Headers({ "X-Trino-Transaction-Id: NONE" }));
 
     // Values that would break the header, and bad tags, are rejected.
     auto with = [] ( auto change ) { ClientOptions x; change(x); return x; };
@@ -2088,6 +2146,11 @@ testTransportRetries()
   *   DELETE .../<id>/...  marks <id> cancelled, 204
   *   GET  /v1/query/<id>  FAILED/USER_CANCELED once cancelled, else RUNNING
   *
+  * Transactions (design §3.6), by exact POST body: START TRANSACTION
+  * returns x-trino-started-transaction-id tx-<id>; ROLLBACK and COMMIT
+  * return x-trino-clear-transaction-id, unless failCommit, when COMMIT
+  * fails with TRANSACTION_ALREADY_ABORTED. "SELECT bad" fails.
+  *
   * With withRows, every page has one integer column and one row.
  **/
 class MockTrino {
@@ -2096,6 +2159,7 @@ public:
     std::atomic<int>   finishAfter { -1 };      // -1: never
     std::atomic<bool>  withRows    { false };
     std::atomic<int>   postStatus  { 200 };
+    std::atomic<bool>  failCommit  { false };
 
     MockTrino()
     {
@@ -2155,6 +2219,15 @@ public:
     {
         std::lock_guard<std::mutex> lock(mutex_);
         requests_.clear();
+        transactions_.clear();
+    }
+
+    /** The X-Trino-Transaction-Id sent with each POST so far, or "(absent)". **/
+    std::vector<std::string>
+    transactions()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return transactions_;
     }
 
 private:
@@ -2165,6 +2238,7 @@ private:
     std::mutex                 mutex_;
     std::vector<std::thread>   workers_;
     std::vector<std::string>   requests_;
+    std::vector<std::string>   transactions_;
     std::set<std::string>      cancelled_;
     int                        statements_ = 0;
 
@@ -2219,18 +2293,19 @@ private:
         const std::string method = line.substr(0, line.find(' '));
         const std::string path   = line.substr(method.size() + 1,
                                                line.rfind(' ') - method.size() - 1);
-        const std::string out    = handle(method, path, in.substr(end + 4, length));
+        const std::string out    = handle(method, path, in.substr(0, end), in.substr(end + 4, length));
 
         ::send(conn, out.data(), out.size(), MSG_NOSIGNAL);
         ::close(conn);
     }
 
     static std::string
-    reply ( int status, const std::string & body )
+    reply ( int status, const std::string & body, const std::string & extraHeader = "" )
     {
         const char * text = status == 200 ? "OK" : status == 204 ? "No Content" : "Error";
         return "HTTP/1.1 " + std::to_string(status) + " " + text + "\r\n"
                "Content-Type: application/json\r\n"
+               + ( extraHeader.empty() ? "" : extraHeader + "\r\n" ) +
                "Content-Length: " + std::to_string(body.size()) + "\r\n"
                "Connection: close\r\n\r\n" + body;
     }
@@ -2256,8 +2331,24 @@ private:
                "\"errorName\":\"USER_CANCELED\",\"errorType\":\"USER_ERROR\"}}";
     }
 
+    static std::string
+    failedPage ( const std::string & id, const std::string & errorName )
+    {
+        return "{\"id\":\"" + id + "\",\"stats\":{\"state\":\"FAILED\"},\"error\":{"
+               "\"message\":\"failed\",\"errorCode\":1,"
+               "\"errorName\":\"" + errorName + "\",\"errorType\":\"USER_ERROR\"}}";
+    }
+
+    static std::string
+    finishedPage ( const std::string & id, const std::string & updateType )
+    {
+        return "{\"id\":\"" + id + "\",\"updateType\":\"" + updateType + "\","
+               "\"stats\":{\"state\":\"FINISHED\"}}";
+    }
+
     std::string
-    handle ( const std::string & method, const std::string & path, const std::string & body )
+    handle ( const std::string & method, const std::string & path,
+             const std::string & head,   const std::string & body )
     {
         std::string id;
         {
@@ -2265,12 +2356,27 @@ private:
             requests_.push_back(method + " " + path);
             if ( method == "POST" && postStatus == 200 )
                 id = "q" + std::to_string(++statements_);
+
+            const std::string txn = "\r\nX-Trino-Transaction-Id: ";
+            const size_t      at  = head.find(txn);
+            if ( method == "POST" )
+                transactions_.push_back(at == std::string::npos ? "(absent)"
+                    : head.substr(at + txn.size(), head.find("\r\n", at + 2) - at - txn.size()));
         }
 
         if ( method == "POST" )
         {
             if ( postStatus != 200 )
                 return reply(postStatus, "busy");
+            if ( body == "START TRANSACTION" )
+                return reply(200, finishedPage(id, "START TRANSACTION"),
+                             "x-trino-started-transaction-id: tx-" + id);
+            if ( body == "ROLLBACK" || ( body == "COMMIT" && ! failCommit ) )
+                return reply(200, finishedPage(id, body), "x-trino-clear-transaction-id: true");
+            if ( body == "COMMIT" )
+                return reply(200, failedPage(id, "TRANSACTION_ALREADY_ABORTED"));
+            if ( body == "SELECT bad" )
+                return reply(200, failedPage(id, "GENERIC_USER_ERROR"));
             if ( body.compare(0, 6, "INSERT") == 0 )
                 return reply(200, "{\"id\":\"" + id + "\",\"updateType\":\"INSERT\","
                                   "\"stats\":{\"state\":\"FINISHED\"}}");
@@ -2535,6 +2641,61 @@ testCancel()
 }
 
 
+/** Transactions against the mock (design §4.6): the id is sent with
+  * every statement, taken from the started/clear headers, and cleared by
+  * a failed COMMIT, but not by other failures.
+ **/
+static void
+testTransactions()
+{
+    using Ids = std::vector<std::string>;
+
+    MockTrino server;
+    Client    c(server.uri(), "c", "s");
+
+    CHECK(c.transactionId().empty());
+
+    // START ... COMMIT.
+    c.execute("START TRANSACTION;");
+    CHECK(c.transactionId() == "tx-q1");
+    c.execute("INSERT INTO t VALUES 1");
+    c.execute("COMMIT");
+    CHECK(c.transactionId().empty());
+    c.execute("INSERT INTO t VALUES 2");
+    CHECK(server.transactions() == Ids({ "NONE", "tx-q1", "tx-q1", "NONE" }));
+
+    // A failed statement leaves the (aborted) transaction open; ROLLBACK
+    // clears it.
+    server.clear();
+    c.execute("START TRANSACTION");
+    CHECK(c.transactionId() == "tx-q5");
+    CHECK_THROWS(QueryException, c.execute("SELECT bad"));
+    CHECK(c.transactionId() == "tx-q5");
+    c.execute("ROLLBACK");
+    CHECK(c.transactionId().empty());
+    CHECK(server.transactions() == Ids({ "NONE", "tx-q5", "tx-q5" }));
+
+    // A failed COMMIT ends the transaction without a clear header.
+    server.failCommit = true;
+    c.execute("START TRANSACTION");
+    CHECK(c.transactionId() == "tx-q8");
+    CHECK_THROWS(QueryException, c.execute("COMMIT"));
+    CHECK(c.transactionId().empty());
+
+    // Any other failure outside a transaction changes nothing.
+    CHECK_THROWS(QueryException, c.execute("SELECT bad"));
+    CHECK(c.transactionId().empty());
+
+    // A moved-to client keeps the transaction.
+    server.failCommit = false;
+    c.execute("START TRANSACTION");
+    Client moved(std::move(c));
+    CHECK(moved.transactionId() == "tx-q11");
+    moved.execute("COMMIT");
+    CHECK(moved.transactionId().empty());
+}
+
+
 static void
 testInsertCancel()
 {
@@ -2641,6 +2802,7 @@ main()
     testTableProcedureSql();
     testProcedureMetrics();
     testQueryInfoCancelled();
+    testIsCommitStatement();
     testVarcharMapParam();
     testMaintenanceClient();
     testRetryable();
@@ -2651,6 +2813,7 @@ main()
     testOperationScope();
     testCancel();
     testInsertCancel();
+    testTransactions();
 
     std::cout << (g_checks - g_failures) << "/" << g_checks << " checks passed\n";
     return g_failures == 0 ? 0 : 1;

@@ -557,6 +557,14 @@ public:
      **/
     const std::map<std::string, std::string> &  preparedStatements() const { return prepared_; }
 
+    /** The open transaction's id, or empty in auto-commit mode. Set by a
+      * successful START TRANSACTION; cleared by COMMIT and ROLLBACK, and
+      * by a failed COMMIT, which also ends the transaction. After any
+      * other failure inside it, the transaction stays open but aborted:
+      * only ROLLBACK works.
+     **/
+    const std::string &  transactionId() const { return transactionId_; }
+
 private:
     
     std::string uri_;
@@ -567,6 +575,7 @@ private:
 
     std::map<std::string, std::string>  session_;
     std::map<std::string, std::string>  prepared_;
+    std::string                         transactionId_;     // empty: auto-commit
 
     ClientOptions                            options_;
     std::unique_ptr<detail::Transport>       transport_;     // created on first request

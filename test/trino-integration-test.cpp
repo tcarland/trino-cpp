@@ -384,20 +384,17 @@ testSession ( Client & client, const std::string & catalog,
     client.resetSessionProperty("query_max_run_time");
     CHECK(client.query("SELECT 1").rows.size() == 1);
 
-    // Unsupported state change: must fail, never be silently ignored. Trino
-    // rejects it up front (INCOMPATIBLE_CLIENT) because we don't send
-    // X-Trino-Transaction-Id; the ProtocolException path is the fallback.
+    // START TRANSACTION is accepted now that X-Trino-Transaction-Id is
+    // sent; ROLLBACK ends it. (The full flow is in the transactions test.)
     try {
         client.execute("START TRANSACTION");
-        std::cout << "  START TRANSACTION: no exception\n";
+        CHECK(! client.transactionId().empty());
+        client.execute("ROLLBACK");
+        CHECK(client.transactionId().empty());
+    }
+    catch ( const TrinoException & ex ) {
+        std::cout << "  START TRANSACTION / ROLLBACK: " << ex.what() << "\n";
         CHECK(false);
-    }
-    catch ( const QueryException & ex ) {
-        std::cout << "  START TRANSACTION: QueryException " << ex.errorName()
-                  << ": " << ex.message() << "\n";
-    }
-    catch ( const ProtocolException & ex ) {
-        std::cout << "  START TRANSACTION: ProtocolException: " << ex.what() << "\n";
     }
 
     // PREPARE returns X-Trino-Added-Prepare, which the client now tracks and

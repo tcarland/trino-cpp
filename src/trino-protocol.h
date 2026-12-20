@@ -40,6 +40,8 @@ struct SessionUpdate {
     std::vector<std::string>            clearSession;        // X-Trino-Clear-Session
     std::map<std::string, std::string>  addedPrepare;        // X-Trino-Added-Prepare (name -> SQL, decoded)
     std::vector<std::string>            deallocatedPrepare;  // X-Trino-Deallocated-Prepare (names, decoded)
+    std::optional<std::string>          startedTransaction;  // X-Trino-Started-Transaction-Id
+    bool                                clearTransaction = false;  // X-Trino-Clear-Transaction-Id
     std::vector<std::string>            unsupported;         // canonical names of other state headers seen
 
     /** True if the server asked for no client-state change at all. **/
@@ -52,13 +54,15 @@ void         applyHeader ( SessionUpdate & update, const std::string & line );
 std::string  preparedStatementHeader ( const std::map<std::string, std::string> & prepared );
 
 void                      validateHeaderOptions ( const ClientOptions & options );
-std::vector<std::string>  requestHeaders        ( const ClientOptions & options );
+std::vector<std::string>  requestHeaders        ( const ClientOptions & options,
+                                                  const std::string   & transactionId );
 
 
 std::string  urlEncode ( const std::string & s );
 std::string  urlDecode ( const std::string & s );
 
 std::string  stripTrailingSemicolon ( const std::string & sql );
+bool         isCommitStatement      ( const std::string & sql );
 
 bool  isValidSessionName ( const std::string & name );
 

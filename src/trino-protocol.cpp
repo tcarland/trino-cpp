@@ -3,6 +3,7 @@
 #include <tcajson/JSON.h>
 
 #include <algorithm>
+#include <cstring>
 #include <utility>
 
 namespace trino {
@@ -192,8 +193,6 @@ parseRows ( const JsonType * item, Page & page )
   * changed client state that this client can't carry yet.
  **/
 const char * const kUnsupportedStateHeaders[] = {
-    "X-Trino-Started-Transaction-Id",
-    "X-Trino-Clear-Transaction-Id",
     "X-Trino-Set-Role",
     "X-Trino-Set-Path",
     "X-Trino-Set-Authorization-User",
@@ -323,7 +322,8 @@ SessionUpdate::empty() const
 {
     return ! setCatalog && ! setSchema && setSession.empty()
         && clearSession.empty() && addedPrepare.empty()
-        && deallocatedPrepare.empty() && unsupported.empty();
+        && deallocatedPrepare.empty() && ! startedTransaction
+        && ! clearTransaction && unsupported.empty();
 }
 
 
@@ -339,11 +339,16 @@ SessionUpdate::empty() const
   * X-Trino-Deallocated-Prepare is "name[,name...]", every part URL-encoded
   * (so a ',' or '=' inside one is %-escaped).
   *
+  * X-Trino-Started-Transaction-Id (START TRANSACTION) and
+  * X-Trino-Clear-Transaction-Id (COMMIT, ROLLBACK): the later one wins.
+  *
   * @throws ProtocolException for an X-Trino-Set-Session or
   *         X-Trino-Clear-Session header whose property name isn't valid
   *         (see isValidSessionName()), a malformed %-escape in a
-  *         session value or prepared-statement header, or a prepare
-  *         header with an empty name or (when added) no '='.
+  *         session value or prepared-statement header, a prepare
+  *         header with an empty name or (when added) no '=', or a
+  *         started transaction id that is empty or has control
+  *         characters.
  **/
 void
 applyHeader ( SessionUpdate & update, const std::string & line )
@@ -420,6 +425,24 @@ applyHeader ( SessionUpdate & update, const std::string & line )
             eraseValue(update.deallocatedPrepare, stmt);
             update.deallocatedPrepare.push_back(stmt);
         }
+    }
+    else if ( name == "x-trino-started-transaction-id" )
+    {
+        // Sent back in X-Trino-Transaction-Id, so it must be a safe value.
+        const bool control = std::any_of(value.begin(), value.end(), [] ( char c ) {
+            return static_cast<unsigned char>(c) < 0x20 || c == 0x7f;
+        });
+        if ( value.empty() || control )
+            throw ProtocolException("Trino response: X-Trino-Started-Transaction-Id has an invalid id '" +
+                                    value + "'");
+
+        update.startedTransaction = value;
+        update.clearTransaction   = false;
+    }
+    else if ( name == "x-trino-clear-transaction-id" )
+    {
+        update.startedTransaction.reset();
+        update.clearTransaction = true;
     }
     else
     {
@@ -566,9 +589,13 @@ validateHeaderOptions ( const ClientOptions & options )
   * lines: X-Trino-Source, -Client-Tags, -Client-Info, -Trace-Token,
   * -Time-Zone, -Language and -Client-Capabilities. An empty option sends
   * no header. The options must have passed validateHeaderOptions().
+  *
+  * X-Trino-Transaction-Id is always sent: `transactionId`, or NONE outside
+  * a transaction. Without it Trino refuses START TRANSACTION
+  * (INCOMPATIBLE_CLIENT).
  **/
 std::vector<std::string>
-requestHeaders ( const ClientOptions & options )
+requestHeaders ( const ClientOptions & options, const std::string & transactionId )
 {
     std::vector<std::string> out;
 
@@ -596,6 +623,8 @@ requestHeaders ( const ClientOptions & options )
     if ( options.parametricDatetime )
         out.push_back("X-Trino-Client-Capabilities: PARAMETRIC_DATETIME");
 
+    out.push_back("X-Trino-Transaction-Id: " + ( transactionId.empty() ? std::string("NONE")
+                                                                         : transactionId ));
     return out;
 }
 
@@ -622,6 +651,53 @@ stripTrailingSemicolon ( const std::string & sql )
     }
 
     return sql.substr(0, end + 1);
+}
+
+
+/** True if `sql` is a COMMIT statement ("COMMIT [WORK]"): its first word,
+  * after whitespace and -- or block comments, is COMMIT in any case.
+ **/
+bool
+isCommitStatement ( const std::string & sql )
+{
+    const char * ws  = " \t\r\n\f\v";
+    size_t       pos = 0;
+
+    while ( true )
+    {
+        pos = sql.find_first_not_of(ws, pos);
+        if ( pos == std::string::npos )
+            return false;
+
+        if ( sql.compare(pos, 2, "--") == 0 )
+        {
+            pos = sql.find('\n', pos);
+            if ( pos == std::string::npos )
+                return false;
+        }
+        else if ( sql.compare(pos, 2, "/*") == 0 )
+        {
+            pos = sql.find("*/", pos + 2);
+            if ( pos == std::string::npos )
+                return false;
+            pos += 2;
+        }
+        else
+            break;
+    }
+
+    const std::string word = "commit";
+    if ( toLower(sql.substr(pos, word.size())) != word )
+        return false;
+
+    // The word must end there: COMMITTED or commit_log is not COMMIT.
+    const size_t after = pos + word.size();
+    if ( after == sql.size() )
+        return true;
+
+    return ( sql[after] != '\0' && std::strchr(" \t\r\n\f\v;", sql[after]) != nullptr )
+        || sql.compare(after, 2, "--") == 0
+        || sql.compare(after, 2, "/*") == 0;
 }
 
 
