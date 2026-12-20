@@ -1,73 +1,16 @@
 #include "trino-query.h"
 #include "trino-protocol.h"
-
-#include <curl/curl.h>
+#include "trino-transport.h"
 
 #include <charconv>
-#include <chrono>
 #include <limits>
-#include <thread>
 #include <utility>
 
 namespace trino {
 
-// ── Internal helpers ──────────────────────────────────────────────────────────
+// ── Internal helpers ──────────────────────────────────────────────────────────────────────────
 
 namespace {
-
-/// libcurl write callback: appends received bytes to a std::string.
-size_t
-writeCallback ( char* ptr, size_t size, size_t nmemb, std::string* out ) 
-{
-    out->append(ptr, size * nmemb);
-    return size * nmemb;
-}
-
-/// libcurl header callback: collects the final response's header lines.
-size_t
-headerCallback ( char * ptr, size_t size, size_t nmemb,
-                 std::vector<std::string> * headers )
-{
-    // Exceptions must not propagate through libcurl's C frames; returning
-    // a short count makes curl_easy_perform() fail with CURLE_WRITE_ERROR.
-    try {
-        detail::collectHeaderLine(*headers, std::string(ptr, size * nmemb));
-    } catch ( ... ) {
-        return 0;
-    }
-    return size * nmemb;
-}
-
-/// RAII wrapper around a CURL easy handle.
-struct CurlHandle {
-    CURL* h;
-    
-    CurlHandle() : h(curl_easy_init()) {
-        if ( ! h ) 
-            throw TrinoException("Failed to initialise libcurl handle");
-    }
-    ~CurlHandle() { curl_easy_cleanup(h); }
-
-    operator CURL*() const { return h; }
-
-    CurlHandle ( const CurlHandle& )            = delete;
-    CurlHandle& operator= ( const CurlHandle& ) = delete;
-};
-
-/// RAII wrapper around a curl_slist header list.
-struct CurlHeaders {
-    curl_slist* list = nullptr;
-
-    CurlHeaders()                                 = default;
-    CurlHeaders ( const CurlHeaders& )            = delete;
-    CurlHeaders& operator= ( const CurlHeaders& ) = delete;
-
-    void add ( const std::string& header ) {
-        list = curl_slist_append(list, header.c_str());
-    }
-    ~CurlHeaders() { curl_slist_free_all(list); }
-};
-
 
 /** Builds QueryException::what(): "<errorName>: <message> (query <id>, line L:C)" **/
 std::string
@@ -274,16 +217,21 @@ const std::string Client::Version = "0.5.1";
   * @param schema   Trino schema name  (X-Trino-Schema  header).
   * @param user     Trino user identity (X-Trino-User   header). Defaults to "trino".
   * @param password Password for basic authentication (optional).
+  * @param options  Timeouts and retry policy.
+  * @throws std::invalid_argument  for invalid options (see setOptions()).
  **/
 Client::Client ( std::string uri,    std::string catalog,
                  std::string schema, std::string user, 
-                 std::string password )
+                 std::string password, ClientOptions options )
   : uri_(std::move(uri)),
     catalog_(std::move(catalog)),
     schema_(std::move(schema)),
     user_(std::move(user)),
-    password_(std::move(password))
+    password_(std::move(password)),
+    options_(std::move(options))
 {
+    detail::validateOptions(options_);
+
     // Normalise: strip trailing slashes from the base URI.
     while ( ! uri_.empty() && uri_.back() == '/' )
         uri_.pop_back();
@@ -291,121 +239,89 @@ Client::Client ( std::string uri,    std::string catalog,
 
 Client::~Client() = default;
 
-// ── Private transport helpers ─────────────────────────────────────────────────
+Client::Client ( Client && ) noexcept              = default;
+Client & Client::operator= ( Client && ) noexcept = default;
 
-/** POST the SQL to /v1/statement; returns the raw JSON body and headers. */
-detail::HttpResponse
-Client::submitQuery ( const std::string & sql ) const
+
+/**
+  * Replace the transport settings, from the next request on.
+  *
+  * @throws std::invalid_argument  for a negative duration, a requestTimeout
+  *         between 0 and 2 s (Trino holds each poll for about 1 s), or a
+  *         RetryPolicy whose initialDelay isn't positive or is longer than
+  *         maxDelay. The current options are kept.
+ **/
+void
+Client::setOptions ( ClientOptions options )
 {
-    CurlHandle  curl;
-    CurlHeaders hdrs;
+    detail::validateOptions(options);
+    options_ = std::move(options);
+}
 
-    hdrs.add("X-Trino-User: "    + user_);
-    hdrs.add("X-Trino-Catalog: " + catalog_);
-    hdrs.add("X-Trino-Schema: "  + schema_);
-    hdrs.add("Content-Type: text/plain");
-    hdrs.add("Accept: application/json");
+// ── Private transport helpers ─────────────────────────────────────────────────────────────────
+
+/** The client's libcurl handle, created on first use (a moved-from
+  * Client gets a new one).
+ **/
+detail::Transport &
+Client::transport()
+{
+    if ( ! transport_ )
+        transport_ = std::make_unique<detail::Transport>();
+    return *transport_;
+}
+
+
+/** POST the SQL to /v1/statement; returns the raw JSON body and headers.
+  * Retried only when the statement can't have reached Trino.
+ **/
+detail::HttpResponse
+Client::submitQuery ( const std::string & sql )
+{
+    detail::Request request;
+
+    request.method   = detail::Method::Post;
+    request.url      = uri_ + "/v1/statement";
+    request.body     = sql;
+    request.user     = user_;
+    request.password = password_;
+
+    request.headers.push_back("X-Trino-User: "    + user_);
+    request.headers.push_back("X-Trino-Catalog: " + catalog_);
+    request.headers.push_back("X-Trino-Schema: "  + schema_);
+    request.headers.push_back("Content-Type: text/plain");
+    request.headers.push_back("Accept: application/json");
 
     // Names are validated on the way in, and values are URL-encoded, so
     // neither can break out of the header.
     for ( const auto & prop : session_ )
-        hdrs.add("X-Trino-Session: " + prop.first + "=" + detail::urlEncode(prop.second));
+        request.headers.push_back("X-Trino-Session: " + prop.first + "=" + detail::urlEncode(prop.second));
 
     // One comma-joined header; names and SQL are URL-encoded the same way.
     if ( ! prepared_.empty() )
-        hdrs.add("X-Trino-Prepared-Statement: " + detail::preparedStatementHeader(prepared_));
+        request.headers.push_back("X-Trino-Prepared-Statement: " + detail::preparedStatementHeader(prepared_));
 
-    const std::string url = uri_ + "/v1/statement";
-    detail::HttpResponse response;
-
-    curl_easy_setopt(curl, CURLOPT_URL,            url.c_str());
-    curl_easy_setopt(curl, CURLOPT_POST,           1L);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS,     sql.c_str());
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE,  static_cast<long>(sql.size()));
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER,     hdrs.list);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION,  writeCallback);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA,      &response.body);
-    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, headerCallback);
-    curl_easy_setopt(curl, CURLOPT_HEADERDATA,     &response.headers);
-
-    // Enable basic authentication if password is provided
-    if ( ! password_.empty() ) {
-        curl_easy_setopt(curl, CURLOPT_HTTPAUTH, CURLAUTH_BASIC);
-        curl_easy_setopt(curl, CURLOPT_USERNAME, user_.c_str());
-        curl_easy_setopt(curl, CURLOPT_PASSWORD, password_.c_str());
-    }
-
-    const CURLcode rc = curl_easy_perform(curl);
-    if ( rc != CURLE_OK ) {
-        throw TrinoException(std::string("libcurl error: ") + curl_easy_strerror(rc));
-    }
-
-    long httpCode = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
-    if ( httpCode < 200 || httpCode >= 300 ) {
-        throw TrinoException("HTTP " + std::to_string(httpCode) +
-                             " submitting query: " + response.body);
-    }
-
-    return response;
+    return detail::send(transport(), request, options_, true);
 }
  
 
-/** GET a nextUri, retrying automatically on HTTP 503. Returns the final
-  * attempt's JSON body and headers.
+/** GET a nextUri, retrying per the client's RetryPolicy. Returns the
+  * final attempt's JSON body and headers.
  **/
 detail::HttpResponse
-Client::fetchNext ( const std::string & nextUri ) const
+Client::fetchNext ( const std::string & nextUri )
 {
-    // Trino returns HTTP 503 when the coordinator is under back-pressure.
-    // Retry the same URI after a short fixed delay.
-    constexpr int  kMaxAttempts = 60;
-    constexpr auto kRetryDelay  = std::chrono::milliseconds(100);
+    detail::Request request;
 
-    for ( int attempt = 0; attempt < kMaxAttempts; ++attempt ) 
-    {
-        CurlHandle  curl;
-        CurlHeaders hdrs;
+    request.method   = detail::Method::Get;
+    request.url      = nextUri;
+    request.user     = user_;
+    request.password = password_;
 
-        hdrs.add("X-Trino-User: " + user_);
-        hdrs.add("Accept: application/json");
+    request.headers.push_back("X-Trino-User: " + user_);
+    request.headers.push_back("Accept: application/json");
 
-        detail::HttpResponse response;
-
-        curl_easy_setopt(curl, CURLOPT_URL,            nextUri.c_str());
-        curl_easy_setopt(curl, CURLOPT_HTTPGET,        1L);
-        curl_easy_setopt(curl, CURLOPT_HTTPHEADER,     hdrs.list);
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION,  writeCallback);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA,      &response.body);
-        curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, headerCallback);
-        curl_easy_setopt(curl, CURLOPT_HEADERDATA,     &response.headers);
-
-        // Enable basic authentication if password is provided
-        if ( ! password_.empty() ) {
-            curl_easy_setopt(curl, CURLOPT_HTTPAUTH, CURLAUTH_BASIC);
-            curl_easy_setopt(curl, CURLOPT_USERNAME, user_.c_str());
-            curl_easy_setopt(curl, CURLOPT_PASSWORD, password_.c_str());
-        }
-
-        const CURLcode rc = curl_easy_perform(curl);
-        if ( rc != CURLE_OK )
-            throw TrinoException(std::string("libcurl error: ") + curl_easy_strerror(rc));
-
-        long httpCode = 0;
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
-
-        if ( httpCode == 200 )
-            return response;
-        if ( httpCode == 503 ) {
-            std::this_thread::sleep_for(kRetryDelay);
-            continue;
-        }
-
-        throw TrinoException("HTTP " + std::to_string(httpCode) +
-                             " fetching results: " + response.body);
-    }
-
-    throw TrinoException("Exceeded maximum retry attempts polling: " + nextUri);
+    return detail::send(transport(), request, options_, true);
 }
 
 
@@ -507,8 +423,8 @@ Client::runQuery ( const std::string & sql, const Params & params,
 /**
   * Execute a SQL statement and collect the full result in memory.
   *
-  * Pages through every nextUri returned by the coordinator and retries
-  * automatically on HTTP 503 back-pressure responses.
+  * Pages through every nextUri returned by the coordinator. Failed
+  * requests are retried per the client's RetryPolicy (ClientOptions).
   *
   * @param sql    SQL statement to execute.
   * @return       Columns, rows, and update type/count when present.

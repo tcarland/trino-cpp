@@ -382,9 +382,21 @@ detail::HttpResponse  request ( Method method, const std::string & url,
 
 - Headers for `POST` are built by `detail::requestHeaders(...)` in
   `trino-protocol.cpp`, so they are unit-testable without a server.
-- `detail::retryable(method, curlCode, httpCode, bodySent)` and
-  `detail::backoffDelay(policy, attempt)` are pure functions with unit
-  tests.
+- The transport is its own internal file, `src/trino-transport.h/.cpp`
+  (step 1): `detail::Transport` (the reused handle, `perform()` for one
+  try), `detail::send()` (the retry loop) and the pure functions
+  `retryable(method, failure, httpCode, requestSent)`,
+  `backoffDelay(policy, retry)` and `validateOptions()`, all unit-tested.
+  libcurl's codes are reduced to `Failure::Timeout`, `Connection` and
+  `Other` so `curl.h` stays out of the header; "request sent" is
+  `CURLINFO_REQUEST_SIZE > 0`.
+- Error messages name the request and the attempts:
+  `libcurl error submitting query (after 4 attempts): Couldn't connect to server`,
+  `HTTP 502 fetching results: <body>`.
+- `CURLOPT_NOSIGNAL` is set, so timeouts don't use `SIGALRM`.
+- The unit tests point clients at `127.0.0.1:1` and set `NO_PROXY` for
+  it: with an HTTP proxy in the environment, the proxy answers (HTTP 511
+  in the sandbox) instead of the connection being refused.
 - The CURL handle and the cancel state live in a private
   `std::unique_ptr<Transport>`; `curl_global_init()` stays the caller's job.
 

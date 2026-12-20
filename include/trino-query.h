@@ -1,10 +1,12 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
 #include <map>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -152,6 +154,7 @@ class Param;
 namespace detail {
 struct Page;
 struct HttpResponse;
+class  Transport;
 
 /** MAP(ARRAY['k', ...], ARRAY['v', ...]): a map(varchar, varchar) literal,
   * for table procedure arguments (Param has no map kind). Every key and
@@ -355,7 +358,30 @@ struct ProcedureResult {
 };
 
 
-// ── Client ────────────────────────────────────────────────────────────────────
+// ── Client ────────────────────────────────────────────────────────────────────────────
+
+/** When and how often a failed request is sent again. Delays start at
+  * initialDelay and double up to maxDelay. Retrying one request stops once
+  * maxRetryTime has been spent on it; 0 disables retries.
+  *
+  * Retried: a result fetch (GET) after HTTP 502/503/504, a timeout or a
+  * connection error; submitting a statement (POST) only after HTTP 503 or
+  * a failure before anything was sent, so a statement never runs twice.
+ **/
+struct RetryPolicy {
+    std::chrono::milliseconds  initialDelay { 100 };      // > 0
+    std::chrono::milliseconds  maxDelay     { 2000 };     // >= initialDelay
+    std::chrono::milliseconds  maxRetryTime { 60000 };    // per request; 0: no retries
+};
+
+
+/** Transport settings for a Client. **/
+struct ClientOptions {
+    std::chrono::milliseconds  connectTimeout { 10000 };  // 0: libcurl's default (300 s)
+    std::chrono::milliseconds  requestTimeout { 60000 };  // one HTTP request; 0: none, else >= 2 s
+    RetryPolicy                retry;
+};
+
 
 /**
   * Lightweight Trino REST client backed by libcurl.
@@ -371,19 +397,26 @@ public:
     static const std::string Version;
 
 
-    Client ( std::string uri,
-             std::string catalog,
-             std::string schema,
-             std::string user     = "trino",
-             std::string password = "" );
+    Client ( std::string   uri,
+             std::string   catalog,
+             std::string   schema,
+             std::string   user     = "trino",
+             std::string   password = "",
+             ClientOptions options  = {} );
 
     virtual ~Client();
 
     Client ( const Client& )            = delete;
-    Client ( Client&& )                 = default;
+    Client ( Client&& ) noexcept;
     
     Client& operator= ( const Client& ) = delete;
-    Client& operator= ( Client&& )      = default;
+    Client& operator= ( Client&& ) noexcept;
+
+    /** Transport settings; setOptions() validates them and applies them
+      * from the next request on.
+     **/
+    const ClientOptions &  options() const { return options_; }
+    void                   setOptions ( ClientOptions options );
 
     QueryResult query     ( const std::string & sql );
     QueryResult query     ( const std::string & sql, const RowHandler & handler );
@@ -465,6 +498,9 @@ private:
     std::map<std::string, std::string>  session_;
     std::map<std::string, std::string>  prepared_;
 
+    ClientOptions                       options_;
+    std::unique_ptr<detail::Transport>  transport_;     // created on first request
+
     // Called once per response page with the raw body and the parsed page.
     // Return false to stop paging.
     using PageHandler = std::function<bool ( const std::string & body,
@@ -473,8 +509,9 @@ private:
     void runQuery ( const std::string & sql, const Params & params,
                     bool withRows, const PageHandler & onPage );
 
-    detail::HttpResponse  submitQuery ( const std::string & sql ) const;
-    detail::HttpResponse  fetchNext   ( const std::string & nextUri ) const;
+    detail::Transport &   transport   ( );
+    detail::HttpResponse  submitQuery ( const std::string & sql );
+    detail::HttpResponse  fetchNext   ( const std::string & nextUri );
 };
 
 

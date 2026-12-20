@@ -157,7 +157,7 @@ sequenceDiagram
         App->>Trino: GET nextUri
         alt server busy
             Trino-->>App: 503 Service Unavailable
-            Note over App: wait 100 ms, retry same URI
+            Note over App: back off (100 ms doubling to 2 s), retry same URI
         else data available
             Trino-->>App: 200 OK  {columns?, data?, nextUri?}
         end
@@ -222,6 +222,8 @@ trino-cpp/
 │   ├── trino-insert.cpp       # Client::insert(), InsertException, INSERT batching
 │   ├── trino-maintenance.h    # Internal: table procedure SQL and metrics (not installed)
 │   ├── trino-maintenance.cpp  # executeTableProcedure(), trino::iceberg maintenance
+│   ├── trino-transport.h      # Internal: reused libcurl handle, retry policy (not installed)
+│   ├── trino-transport.cpp    # Internal: HTTP requests, timeouts, retries
 │   └── main.cpp               # trinoquery CLI / table printer
 └── test/
     ├── trino-protocol-test.cpp     # Unit tests on recorded responses (make test)

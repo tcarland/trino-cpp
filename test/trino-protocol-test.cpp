@@ -10,8 +10,11 @@
 #include "trino-maintenance.h"
 #include "trino-protocol.h"
 #include "trino-query.h"
+#include "trino-transport.h"
 
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <functional>
 #include <iostream>
@@ -25,6 +28,7 @@
 
 using trino::Column;
 using trino::Client;
+using trino::ClientOptions;
 using trino::InsertException;
 using trino::InsertOptions;
 using trino::InsertResult;
@@ -35,6 +39,8 @@ using trino::ProtocolException;
 using trino::QueryException;
 using trino::QueryResult;
 using trino::Row;
+using trino::RetryPolicy;
+using trino::TrinoException;
 using trino::Value;
 using trino::ValueError;
 using trino::quoteIdentifier;
@@ -59,6 +65,18 @@ using trino::detail::urlEncode;
 using trino::detail::utf16Length;
 using trino::detail::varcharMapParam;
 using trino::detail::wrapExecuteImmediate;
+
+using namespace std::chrono_literals;
+
+
+/** Options for clients pointed at a closed port: fail at once. **/
+static ClientOptions
+noRetry()
+{
+    ClientOptions o;
+    o.retry.maxRetryTime = 0ms;
+    return o;
+}
 
 static int  g_checks   = 0;
 static int  g_failures = 0;
@@ -1433,7 +1451,7 @@ testInsertValidation()
 {
     // Nothing listens on port 1: every check below must fail before a
     // request, except the last two, which show the transport failure path.
-    Client c("http://127.0.0.1:1", "iceberg", "default");
+    Client c("http://127.0.0.1:1", "iceberg", "default", "trino", "", noRetry());
 
     const std::vector<std::string>   cols  = { "id", "name" };
     const std::vector<Params>        good  = { { 1, "a" }, { 2, "b" } };
@@ -1685,7 +1703,7 @@ testMaintenanceClient()
     namespace ice = trino::iceberg;
 
     // Nothing listens on port 1: these must fail before a request.
-    Client c("http://127.0.0.1:1", "iceberg", "default");
+    Client c("http://127.0.0.1:1", "iceberg", "default", "trino", "", noRetry());
 
     CHECK_THROWS(std::invalid_argument, c.executeTableProcedure({ "t" }, "a b"));
     CHECK_THROWS(std::invalid_argument, c.executeTableProcedure({ "t" }, "p", { { "x y", 1 } }));
@@ -1720,11 +1738,223 @@ testMaintenanceClient()
     CHECK_THROWS(std::invalid_argument, ice::setMinRetention(c, "1h", "bad catalog"));
     CHECK(s.empty());
 
-    Client nocat("http://127.0.0.1:1", "", "");
+    Client nocat("http://127.0.0.1:1", "", "", "trino", "", noRetry());
     CHECK_THROWS(std::invalid_argument, ice::setMinRetention(nocat, "1h"));
     CHECK_THROWS(std::invalid_argument, ice::resetMinRetention(nocat));
     ice::setMinRetention(nocat, "1h", "iceberg");
     CHECK(nocat.sessionProperties().size() == 2);
+}
+
+
+// ── Transport ─────────────────────────────────────────────────────────────────────────
+
+static void
+testRetryable()
+{
+    using trino::detail::Failure;
+    using trino::detail::Method;
+    using trino::detail::retryable;
+
+    // GET <nextUri>: proxy and back-pressure errors, timeouts, connection errors.
+    for ( long code : { 502L, 503L, 504L } )
+        CHECK(retryable(Method::Get, Failure::None, code, true));
+    for ( long code : { 400L, 401L, 404L, 410L, 429L, 500L, 431L } )
+        CHECK(! retryable(Method::Get, Failure::None, code, true));
+    CHECK(retryable(Method::Get, Failure::Timeout, 0, true));
+    CHECK(retryable(Method::Get, Failure::Timeout, 0, false));
+    CHECK(retryable(Method::Get, Failure::Connection, 0, true));
+    CHECK(retryable(Method::Get, Failure::Connection, 0, false));
+    CHECK(! retryable(Method::Get, Failure::Other, 0, false));
+
+    // POST: only when the query can't have been created.
+    CHECK(retryable(Method::Post, Failure::None, 503, true));
+    CHECK(! retryable(Method::Post, Failure::None, 502, true));
+    CHECK(! retryable(Method::Post, Failure::None, 504, true));
+    CHECK(! retryable(Method::Post, Failure::None, 500, true));
+    CHECK(retryable(Method::Post, Failure::Connection, 0, false));
+    CHECK(retryable(Method::Post, Failure::Timeout, 0, false));
+    CHECK(! retryable(Method::Post, Failure::Connection, 0, true));
+    CHECK(! retryable(Method::Post, Failure::Timeout, 0, true));
+    CHECK(! retryable(Method::Post, Failure::Other, 0, false));
+
+    // DELETE: never.
+    CHECK(! retryable(Method::Delete, Failure::None, 503, true));
+    CHECK(! retryable(Method::Delete, Failure::Connection, 0, false));
+    CHECK(! retryable(Method::Delete, Failure::Timeout, 0, true));
+}
+
+
+static void
+testBackoffDelay()
+{
+    using trino::detail::backoffDelay;
+
+    RetryPolicy p;      // 100 ms doubling to 2 s
+    CHECK(backoffDelay(p, 0) == 100ms);
+    CHECK(backoffDelay(p, 1) == 200ms);
+    CHECK(backoffDelay(p, 2) == 400ms);
+    CHECK(backoffDelay(p, 3) == 800ms);
+    CHECK(backoffDelay(p, 4) == 1600ms);
+    CHECK(backoffDelay(p, 5) == 2000ms);
+    CHECK(backoffDelay(p, 6) == 2000ms);
+    CHECK(backoffDelay(p, 1000000) == 2000ms);     // no overflow
+
+    RetryPolicy flat;
+    flat.initialDelay = 250ms;
+    flat.maxDelay     = 250ms;
+    CHECK(backoffDelay(flat, 0) == 250ms);
+    CHECK(backoffDelay(flat, 9) == 250ms);
+
+    RetryPolicy odd;
+    odd.initialDelay = 300ms;
+    odd.maxDelay     = 1000ms;
+    CHECK(backoffDelay(odd, 1) == 600ms);
+    CHECK(backoffDelay(odd, 2) == 1000ms);
+}
+
+
+static void
+testClientOptions()
+{
+    using trino::detail::validateOptions;
+
+    const ClientOptions d;
+    CHECK(d.connectTimeout == 10s);
+    CHECK(d.requestTimeout == 60s);
+    CHECK(d.retry.initialDelay == 100ms);
+    CHECK(d.retry.maxDelay == 2s);
+    CHECK(d.retry.maxRetryTime == 60s);
+    validateOptions(d);
+
+    auto with = [] ( auto change ) { ClientOptions o; change(o); return o; };
+
+    // Accepted edge values.
+    validateOptions(with([] ( ClientOptions & o ) { o.connectTimeout = 0ms; }));
+    validateOptions(with([] ( ClientOptions & o ) { o.requestTimeout = 0ms; }));
+    validateOptions(with([] ( ClientOptions & o ) { o.requestTimeout = 2s; }));
+    validateOptions(with([] ( ClientOptions & o ) { o.retry.maxRetryTime = 0ms; }));
+    validateOptions(with([] ( ClientOptions & o ) { o.retry.maxDelay = o.retry.initialDelay; }));
+
+    // Rejected.
+    CHECK_THROWS(std::invalid_argument,
+                 validateOptions(with([] ( ClientOptions & o ) { o.connectTimeout = -1ms; })));
+    CHECK_THROWS(std::invalid_argument,
+                 validateOptions(with([] ( ClientOptions & o ) { o.requestTimeout = -1ms; })));
+    CHECK_THROWS(std::invalid_argument,
+                 validateOptions(with([] ( ClientOptions & o ) { o.requestTimeout = 1ms; })));
+    CHECK_THROWS(std::invalid_argument,
+                 validateOptions(with([] ( ClientOptions & o ) { o.requestTimeout = 1999ms; })));
+    CHECK_THROWS(std::invalid_argument,
+                 validateOptions(with([] ( ClientOptions & o ) { o.retry.initialDelay = 0ms; })));
+    CHECK_THROWS(std::invalid_argument,
+                 validateOptions(with([] ( ClientOptions & o ) { o.retry.maxDelay = 50ms; })));
+    CHECK_THROWS(std::invalid_argument,
+                 validateOptions(with([] ( ClientOptions & o ) { o.retry.maxRetryTime = -1ms; })));
+
+    // Through Client: the constructor and setOptions() validate; a rejected
+    // setOptions() keeps the current options.
+    ClientOptions bad;
+    bad.requestTimeout = 500ms;
+    CHECK_THROWS(std::invalid_argument, Client("http://127.0.0.1:1", "c", "s", "u", "", bad));
+
+    Client c("http://127.0.0.1:1", "c", "s");
+    CHECK(c.options().requestTimeout == 60s);
+
+    ClientOptions mine;
+    mine.requestTimeout     = 5s;
+    mine.retry.maxRetryTime = 0ms;
+    c.setOptions(mine);
+    CHECK(c.options().requestTimeout == 5s);
+    CHECK(c.options().retry.maxRetryTime == 0ms);
+
+    CHECK_THROWS(std::invalid_argument, c.setOptions(bad));
+    CHECK(c.options().requestTimeout == 5s);
+
+    // Moving keeps the options; the moved-from client still works (it
+    // gets a new handle) and fails in transport like any other.
+    Client moved(std::move(c));
+    CHECK(moved.options().requestTimeout == 5s);
+    CHECK_THROWS(TrinoException, c.execute("SELECT 1"));      // NOLINT(bugprone-use-after-move)
+    c = std::move(moved);
+    CHECK(c.options().requestTimeout == 5s);
+}
+
+
+/** what() of the TrinoException thrown by `fn`, or "" if none. **/
+template <typename Fn>
+static std::string
+transportError ( Fn fn )
+{
+    try {
+        fn();
+    } catch ( const TrinoException & ex ) {
+        return ex.what();
+    }
+    return "";
+}
+
+
+static void
+testTransportRetries()
+{
+    using trino::detail::Method;
+    using trino::detail::Request;
+    using trino::detail::Transport;
+    using trino::detail::send;
+    using Clock = std::chrono::steady_clock;
+
+    // Nothing listens on port 1: every attempt is a connection error
+    // before anything is sent.
+    ClientOptions o;
+    o.retry.initialDelay = 20ms;
+    o.retry.maxDelay     = 40ms;
+    o.retry.maxRetryTime = 150ms;
+
+    Transport transport;
+    Request   get;
+    get.method = Method::Get;
+    get.url    = "http://127.0.0.1:1/v1/statement/executing/q/y/1";
+
+    // GET: retried with 20, 40, 40, ... ms delays until 150 ms are spent.
+    Clock::time_point t0  = Clock::now();
+    std::string       msg = transportError([&] { send(transport, get, o, true); });
+    auto              ms  = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0);
+    CHECK(contains(msg, "libcurl error fetching results (after "));
+    CHECK(contains(msg, " attempts): "));
+    CHECK(ms >= 100ms);
+    CHECK(ms < 2s);
+
+    // retry == false: one attempt, no count.
+    msg = transportError([&] { send(transport, get, o, false); });
+    CHECK(contains(msg, "libcurl error fetching results: "));
+
+    // POST that never reached the server: retried.
+    Request post = get;
+    post.method  = Method::Post;
+    post.url     = "http://127.0.0.1:1/v1/statement";
+    post.body    = "SELECT 1";
+    msg = transportError([&] { send(transport, post, o, true); });
+    CHECK(contains(msg, "libcurl error submitting query (after "));
+
+    // DELETE: never retried.
+    Request del = get;
+    del.method  = Method::Delete;
+    msg = transportError([&] { send(transport, del, o, true); });
+    CHECK(contains(msg, "libcurl error cancelling query: "));
+
+    // maxRetryTime 0: no retries.
+    o.retry.maxRetryTime = 0ms;
+    msg = transportError([&] { send(transport, get, o, true); });
+    CHECK(contains(msg, "libcurl error fetching results: "));
+
+    // Through Client, with the default policy shortened.
+    ClientOptions quick;
+    quick.retry.initialDelay = 10ms;
+    quick.retry.maxDelay     = 10ms;
+    quick.retry.maxRetryTime = 50ms;
+    Client c("http://127.0.0.1:1", "c", "s", "u", "", quick);
+    msg = transportError([&] { c.query("SELECT 1"); });
+    CHECK(contains(msg, "libcurl error submitting query (after "));
 }
 
 
@@ -1733,6 +1963,11 @@ testMaintenanceClient()
 int
 main()
 {
+    // The transport tests expect a refused connection on 127.0.0.1:1, not
+    // an answer from an HTTP proxy configured in the environment.
+    setenv("NO_PROXY", "127.0.0.1", 1);
+    setenv("no_proxy", "127.0.0.1", 1);
+
     testTypesPage();
     testBigintExtremes();
     testDoubles();
@@ -1770,6 +2005,10 @@ main()
     testProcedureMetrics();
     testVarcharMapParam();
     testMaintenanceClient();
+    testRetryable();
+    testBackoffDelay();
+    testClientOptions();
+    testTransportRetries();
 
     std::cout << (g_checks - g_failures) << "/" << g_checks << " checks passed\n";
     return g_failures == 0 ? 0 : 1;
