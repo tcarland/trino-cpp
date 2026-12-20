@@ -1,10 +1,12 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
 #include <map>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -61,6 +63,37 @@ private:
 class ProtocolException : public TrinoException {
 public:
     using TrinoException::TrinoException;
+};
+
+
+/** An operation was stopped by Client::cancel() or by
+  * ClientOptions::queryTimeout. A running statement is cancelled on the
+  * server first.
+  *
+  *   queryId()    The statement that was stopped; empty if none had been
+  *                created yet.
+  *   confirmed()  The statement didn't complete: the server reported it
+  *                cancelled, or it was never sent. When false it may have
+  *                completed (it finished before the cancel arrived, or the
+  *                cancel interrupted its submission). Always false for a
+  *                write that had started (INSERT, CTAS, DELETE, a table
+  *                procedure, DDL, ...): Trino can commit it and still
+  *                report it cancelled.
+ **/
+class CancelledException : public TrinoException {
+public:
+    enum class Reason { Requested, Timeout };
+
+    CancelledException ( Reason reason, const std::string & queryId, bool confirmed );
+
+    Reason               reason()    const { return reason_; }
+    const std::string &  queryId()   const { return queryId_; }
+    bool                 confirmed() const { return confirmed_; }
+
+private:
+    Reason       reason_;
+    std::string  queryId_;
+    bool         confirmed_;
 };
 
 
@@ -152,6 +185,9 @@ class Param;
 namespace detail {
 struct Page;
 struct HttpResponse;
+struct Interrupt;
+struct OperationState;
+class  Transport;
 
 /** MAP(ARRAY['k', ...], ARRAY['v', ...]): a map(varchar, varchar) literal,
   * for table procedure arguments (Param has no map kind). Every key and
@@ -305,22 +341,28 @@ using RowSource = std::function<bool ( Params & row )>;
   *                               literal, or a problem found before
   *                               sending); otherwise -1.
   *   outcomeUnknown()            The connection failed or a response was
-  *                               unreadable while a statement ran, so it
-  *                               may still have committed. Check the
-  *                               table before resuming.
+  *                               unreadable while a statement ran, or it
+  *                               was cancelled while running, so it may
+  *                               still have committed. Check the table
+  *                               before resuming.
   *   queryError()                The server's error, when there was one.
   *                               Its line() / column() refer to the
   *                               generated INSERT statement.
+  *   cancelled()                 Set when Client::cancel() or queryTimeout
+  *                               stopped the insert. failedCount() is 0
+  *                               if it stopped between statements;
+  *                               otherwise outcomeUnknown() is true.
  **/
 class InsertException : public TrinoException {
 public:
-    InsertException ( const std::string             & reason,
-                      InsertResult                    result,
-                      int64_t                         failedRow,
-                      int64_t                         failedCount,
-                      int64_t                         row,
-                      bool                            outcomeUnknown,
-                      std::optional<QueryException>   queryError = std::nullopt );
+    InsertException ( const std::string                  & reason,
+                      InsertResult                         result,
+                      int64_t                              failedRow,
+                      int64_t                              failedCount,
+                      int64_t                              row,
+                      bool                                 outcomeUnknown,
+                      std::optional<QueryException>        queryError = std::nullopt,
+                      std::optional<CancelledException>    cancelled  = std::nullopt );
 
     const InsertResult &  result()         const { return result_; }
     int64_t               rowsInserted()   const { return result_.rows; }
@@ -329,15 +371,17 @@ public:
     int64_t               row()            const { return row_; }
     bool                  outcomeUnknown() const { return outcomeUnknown_; }
 
-    const std::optional<QueryException> &  queryError() const { return queryError_; }
+    const std::optional<QueryException> &      queryError() const { return queryError_; }
+    const std::optional<CancelledException> &  cancelled()  const { return cancelled_; }
 
 private:
-    InsertResult                    result_;
-    int64_t                         failedRow_;
-    int64_t                         failedCount_;
-    int64_t                         row_;
-    bool                            outcomeUnknown_;
-    std::optional<QueryException>   queryError_;
+    InsertResult                        result_;
+    int64_t                             failedRow_;
+    int64_t                             failedCount_;
+    int64_t                             row_;
+    bool                                outcomeUnknown_;
+    std::optional<QueryException>       queryError_;
+    std::optional<CancelledException>   cancelled_;
 };
 
 
@@ -355,7 +399,57 @@ struct ProcedureResult {
 };
 
 
-// ── Client ────────────────────────────────────────────────────────────────────
+// ── Client ────────────────────────────────────────────────────────────────────────────
+
+/** When and how often a failed request is sent again. Delays start at
+  * initialDelay and double up to maxDelay. Retrying one request stops once
+  * maxRetryTime has been spent on it; 0 disables retries.
+  *
+  * Retried: a result fetch (GET) after HTTP 502/503/504, a timeout or a
+  * connection error; submitting a statement (POST) only after HTTP 503 or
+  * a failure before anything was sent, so a statement never runs twice.
+ **/
+struct RetryPolicy {
+    std::chrono::milliseconds  initialDelay { 100 };      // > 0
+    std::chrono::milliseconds  maxDelay     { 2000 };     // >= initialDelay
+    std::chrono::milliseconds  maxRetryTime { 60000 };    // per request; 0: no retries
+};
+
+
+/** Transport settings, and how the client identifies itself to Trino.
+  *
+  * The identification and session fields are sent with every statement;
+  * an empty one sends no header. A value may not contain CR, LF or NUL,
+  * and a client tag may not be empty or contain ','. The server checks the
+  * rest: an unknown timeZone fails the next statement with NOT_SUPPORTED.
+ **/
+struct ClientOptions {
+    std::chrono::milliseconds  connectTimeout { 10000 };  // 0: libcurl's default (300 s)
+    std::chrono::milliseconds  requestTimeout { 60000 };  // one HTTP request; 0: none, else >= 2 s
+
+    /** Limit for one operation (query(), execute(), insert(), ...) as a
+      * whole, including queueing, paging and retries; 0: none. When it
+      * passes, the statement is cancelled and CancelledException (reason
+      * Timeout) is thrown. For a limit enforced by the server, set the
+      * query_max_run_time session property instead.
+     **/
+    std::chrono::milliseconds  queryTimeout   { 0 };
+    RetryPolicy                retry;
+
+    std::string                source = "trino-cpp";     // X-Trino-Source
+    std::vector<std::string>   clientTags;               // X-Trino-Client-Tags, joined with ','
+    std::string                clientInfo;               // X-Trino-Client-Info
+    std::string                traceToken;               // X-Trino-Trace-Token
+    std::string                timeZone;                 // X-Trino-Time-Zone, e.g. "Asia/Tokyo"
+    std::string                language;                 // X-Trino-Language, e.g. "en-US"
+
+    /** Ask for time and timestamp text at the column's full precision
+      * (e.g. timestamp(6) "2026-01-02 03:04:05.123456") instead of
+      * rounded to milliseconds. timestamp(0) then has no fraction.
+     **/
+    bool                       parametricDatetime = false;
+};
+
 
 /**
   * Lightweight Trino REST client backed by libcurl.
@@ -364,26 +458,40 @@ struct ProcedureResult {
   *   trino::Client client("http://localhost:8080", "tpch", "sf1");
   *   trino::QueryResult result = client.query("SELECT * FROM orders LIMIT 100");
   *
-  * The client is not thread-safe; create one instance per thread.
+  * The client is not thread-safe; create one instance per thread. The one
+  * exception is cancel(), which may be called from any thread or from a
+  * signal handler.
  **/
 class Client {
 public:
     static const std::string Version;
 
 
-    Client ( std::string uri,
-             std::string catalog,
-             std::string schema,
-             std::string user     = "trino",
-             std::string password = "" );
+    Client ( std::string   uri,
+             std::string   catalog,
+             std::string   schema,
+             std::string   user     = "trino",
+             std::string   password = "",
+             ClientOptions options  = {} );
 
     virtual ~Client();
 
     Client ( const Client& )            = delete;
-    Client ( Client&& )                 = default;
+    Client ( Client&& ) noexcept;
     
     Client& operator= ( const Client& ) = delete;
-    Client& operator= ( Client&& )      = default;
+    Client& operator= ( Client&& ) noexcept;
+
+    /** Transport and identification settings; setOptions() validates them
+      * and applies them from the next request on.
+     **/
+    const ClientOptions &  options() const { return options_; }
+    void                   setOptions ( ClientOptions options );
+
+    /** Stop the running operation, if any; see src/trino-query.cpp.
+      * Thread-safe and async-signal-safe.
+     **/
+    void  cancel() noexcept;
 
     QueryResult query     ( const std::string & sql );
     QueryResult query     ( const std::string & sql, const RowHandler & handler );
@@ -454,6 +562,14 @@ public:
      **/
     const std::map<std::string, std::string> &  preparedStatements() const { return prepared_; }
 
+    /** The open transaction's id, or empty in auto-commit mode. Set by a
+      * successful START TRANSACTION; cleared by COMMIT and ROLLBACK, and
+      * by a failed COMMIT, which also ends the transaction. After any
+      * other failure inside it, the transaction stays open but aborted:
+      * only ROLLBACK works.
+     **/
+    const std::string &  transactionId() const { return transactionId_; }
+
 private:
     
     std::string uri_;
@@ -464,6 +580,11 @@ private:
 
     std::map<std::string, std::string>  session_;
     std::map<std::string, std::string>  prepared_;
+    std::string                         transactionId_;     // empty: auto-commit
+
+    ClientOptions                            options_;
+    std::unique_ptr<detail::Transport>       transport_;     // created on first request
+    std::unique_ptr<detail::OperationState>  operations_;    // what cancel() acts on
 
     // Called once per response page with the raw body and the parsed page.
     // Return false to stop paging.
@@ -473,8 +594,13 @@ private:
     void runQuery ( const std::string & sql, const Params & params,
                     bool withRows, const PageHandler & onPage );
 
-    detail::HttpResponse  submitQuery ( const std::string & sql ) const;
-    detail::HttpResponse  fetchNext   ( const std::string & nextUri ) const;
+    detail::Transport &       transport   ( );
+    detail::OperationState &  operations  ( );
+    detail::HttpResponse      submitQuery ( const std::string & sql );
+    detail::HttpResponse      fetchNext   ( const std::string & nextUri );
+    bool                      stopQuery   ( const std::string & nextUri,
+                                            const std::string & queryId,
+                                            bool                confirm ) noexcept;
 };
 
 

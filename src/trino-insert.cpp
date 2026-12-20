@@ -8,6 +8,7 @@
  *  mapping still holds for them.
  */
 #include "trino-insert.h"
+#include "trino-transport.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -208,13 +209,14 @@ insertMessage ( const std::string & reason, int64_t committed,
 } // namespace
 
 
-InsertException::InsertException ( const std::string             & reason,
-                                   InsertResult                    result,
-                                   int64_t                         failedRow,
-                                   int64_t                         failedCount,
-                                   int64_t                         row,
-                                   bool                            outcomeUnknown,
-                                   std::optional<QueryException>   queryError )
+InsertException::InsertException ( const std::string                  & reason,
+                                   InsertResult                         result,
+                                   int64_t                              failedRow,
+                                   int64_t                              failedCount,
+                                   int64_t                              row,
+                                   bool                                 outcomeUnknown,
+                                   std::optional<QueryException>        queryError,
+                                   std::optional<CancelledException>    cancelled )
     : TrinoException(insertMessage(reason, result.rows, failedRow, failedCount,
                                    row, outcomeUnknown)),
       result_(std::move(result)),
@@ -222,7 +224,8 @@ InsertException::InsertException ( const std::string             & reason,
       failedCount_(failedCount),
       row_(row),
       outcomeUnknown_(outcomeUnknown),
-      queryError_(std::move(queryError))
+      queryError_(std::move(queryError)),
+      cancelled_(std::move(cancelled))
 {}
 
 
@@ -236,14 +239,17 @@ using RowFetcher = std::function<const Params * ( )>;
 
 /** The loop shared by both insert() overloads (design §5.4).
   *
-  * @param width  values per row; 0 takes the first row's width.
+  * @param width      values per row; 0 takes the first row's width.
+  * @param interrupt  the insert's operation; checked before each row is
+  *                   fetched, so a slow RowSource can be cancelled too.
  **/
 InsertResult
-runInsert ( Client                 & client,
-            detail::InsertBuilder  & builder,
-            size_t                   width,
-            const InsertOptions    & options,
-            const RowFetcher       & next )
+runInsert ( Client                   & client,
+            detail::InsertBuilder    & builder,
+            size_t                     width,
+            const InsertOptions      & options,
+            const detail::Interrupt  & interrupt,
+            const RowFetcher         & next )
 {
     InsertResult  result;
     int64_t       index = 0;     // input index of the next row
@@ -267,6 +273,15 @@ runInsert ( Client                 & client,
 
             throw InsertException(ex.errorName() + ": " + ex.message(),
                                   result, first, count, row, false, ex);
+        }
+        catch ( const CancelledException & ex )
+        {
+            // Design §5.3: stopped before the statement was sent, cancelled
+            // on the server, or possibly committed.
+            const bool notSent = ex.queryId().empty() && ex.confirmed();
+
+            throw InsertException(ex.what(), result, first, notSent ? 0 : count, -1,
+                                  ! ex.confirmed(), std::nullopt, ex);
         }
         catch ( const TrinoException & ex )
         {
@@ -300,8 +315,20 @@ runInsert ( Client                 & client,
         return false;
     };
 
-    while ( const Params * row = next() )
+    while ( true )
     {
+        if ( const detail::Stop stop = interrupt.check(); stop != detail::Stop::None )
+        {
+            CancelledException ex(stop == detail::Stop::Timeout ? CancelledException::Reason::Timeout
+                                                                : CancelledException::Reason::Requested,
+                                  "", true);
+            throw InsertException(ex.what(), result, result.rows, 0, -1, false, std::nullopt, ex);
+        }
+
+        const Params * row = next();
+        if ( row == nullptr )
+            break;
+
         if ( width == 0 )
             width = row->size();
 
@@ -358,7 +385,9 @@ runInsert ( Client                 & client,
   *         column name, maxRows == 0, maxChars too small for the header, or
   *         a row of the wrong width or with no values.
   * @throws InsertException  if a statement fails, or a row is larger than
-  *         maxChars; see InsertException for what was committed.
+  *         maxChars; see InsertException for what was committed. Also
+  *         after cancel() or when queryTimeout passes (for the whole
+  *         insert), with cancelled() set.
   * @throws anything thrown by options.onBatch, unchanged (the batch it
   *         reports has committed).
  **/
@@ -387,8 +416,11 @@ Client::insert ( const std::vector<std::string> & table,
                                         + " values; expected " + std::to_string(width));
     }
 
+    detail::OperationScope scope(operations(), options_.queryTimeout);
+
     size_t i = 0;
-    return runInsert(*this, builder, width, options, [&rows, &i] ( ) -> const Params * {
+    return runInsert(*this, builder, width, options, operations().interrupt,
+                     [&rows, &i] ( ) -> const Params * {
         return i < rows.size() ? &rows[i++] : nullptr;
     });
 }
@@ -425,11 +457,13 @@ Client::insert ( const std::vector<std::string> & table,
     if ( ! source )
         throw std::invalid_argument("trino::Client::insert: empty RowSource");
 
-    detail::InsertBuilder builder(detail::insertHeader(table, columns),
-                                  options.maxRows, options.maxChars);
-    Params                buffer;
+    detail::InsertBuilder  builder(detail::insertHeader(table, columns),
+                                   options.maxRows, options.maxChars);
+    Params                 buffer;
+    detail::OperationScope scope(operations(), options_.queryTimeout);
 
-    return runInsert(*this, builder, columns.size(), options, [&source, &buffer] ( ) -> const Params * {
+    return runInsert(*this, builder, columns.size(), options, operations().interrupt,
+                     [&source, &buffer] ( ) -> const Params * {
         buffer.clear();
         return source(buffer) ? &buffer : nullptr;
     });

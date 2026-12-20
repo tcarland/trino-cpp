@@ -1,9 +1,10 @@
 /*  Integration tests against a real Trino coordinator (opt-in).
  *
  *  Covers the real-server checklists in docs/design-structured-results.md §7,
- *  docs/design-execute.md §7, docs/design-prepared-statements.md §7 and
- *  docs/design-bulk-insert.md §7, and logs what the server sends for each
- *  statement type (the "verify" rows in design-execute.md §3).
+ *  docs/design-execute.md §7, docs/design-prepared-statements.md §7,
+ *  docs/design-bulk-insert.md §7 and docs/design-session-control.md §7,
+ *  and logs what the server sends for each statement type (the "verify"
+ *  rows in design-execute.md §3).
  *
  *  Environment:
  *    TRINO_URI            coordinator base URI (required; exit 77 = skipped if unset)
@@ -19,6 +20,8 @@
 
 #include <unistd.h>
 
+#include <curl/curl.h>
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -27,13 +30,17 @@
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
+using trino::CancelledException;
 using trino::Client;
+using trino::ClientOptions;
 using trino::ExecuteResult;
 using trino::InsertException;
 using trino::InsertOptions;
@@ -384,20 +391,17 @@ testSession ( Client & client, const std::string & catalog,
     client.resetSessionProperty("query_max_run_time");
     CHECK(client.query("SELECT 1").rows.size() == 1);
 
-    // Unsupported state change: must fail, never be silently ignored. Trino
-    // rejects it up front (INCOMPATIBLE_CLIENT) because we don't send
-    // X-Trino-Transaction-Id; the ProtocolException path is the fallback.
+    // START TRANSACTION is accepted now that X-Trino-Transaction-Id is
+    // sent; ROLLBACK ends it. (The full flow is in the transactions test.)
     try {
         client.execute("START TRANSACTION");
-        std::cout << "  START TRANSACTION: no exception\n";
+        CHECK(! client.transactionId().empty());
+        client.execute("ROLLBACK");
+        CHECK(client.transactionId().empty());
+    }
+    catch ( const TrinoException & ex ) {
+        std::cout << "  START TRANSACTION / ROLLBACK: " << ex.what() << "\n";
         CHECK(false);
-    }
-    catch ( const QueryException & ex ) {
-        std::cout << "  START TRANSACTION: QueryException " << ex.errorName()
-                  << ": " << ex.message() << "\n";
-    }
-    catch ( const ProtocolException & ex ) {
-        std::cout << "  START TRANSACTION: ProtocolException: " << ex.what() << "\n";
     }
 
     // PREPARE returns X-Trino-Added-Prepare, which the client now tracks and
@@ -1158,6 +1162,477 @@ testMaintenance ( Client & client, const Name & table, const Name & utable,
 }
 
 
+// ── Item 5: session control, timeouts and cancellation ──────────────────────
+
+using Clock = std::chrono::steady_clock;
+using std::chrono::milliseconds;
+
+// Runs far longer than any test waits (10^4 x 10^4 x 300 rows to count).
+// The client that runs it sets query_max_run_time=60s, so a missed cancel
+// can't leave it running on the cluster for long.
+static const char * const kSlowQuery =
+    "SELECT count(*) FROM UNNEST(sequence(1, 10000)) a(x) "
+    "CROSS JOIN UNNEST(sequence(1, 10000)) b(y) CROSS JOIN UNNEST(sequence(1, 300)) c(z)";
+
+// Ten million rows: many result pages.
+static const char * const kManyRows =
+    "SELECT x FROM UNNEST(sequence(1, 10000)) a(x) CROSS JOIN UNNEST(sequence(1, 1000)) b(y)";
+
+
+/** Connection details, for tests that need clients of their own. **/
+struct Server {
+    std::string  uri;
+    std::string  user;
+    std::string  password;
+};
+
+
+/** Run `fn` on another thread after `delay`; joined on destruction. **/
+class After {
+public:
+    After ( milliseconds delay, std::function<void ( )> fn )
+        : thread_([delay, fn] { std::this_thread::sleep_for(delay); fn(); })
+    {}
+    ~After() { thread_.join(); }
+
+private:
+    std::thread  thread_;
+};
+
+
+static long long
+since ( Clock::time_point t0 )
+{
+    return std::chrono::duration_cast<milliseconds>(Clock::now() - t0).count();
+}
+
+
+/** "STATE[ ERROR_CODE]" of a query in system.runtime.queries, polled for
+  * up to 10 s until it is FINISHED or FAILED; "" if it isn't listed.
+ **/
+static std::string
+serverOutcome ( Client & client, const std::string & queryId )
+{
+    const Clock::time_point giveUp = Clock::now() + std::chrono::seconds(10);
+    std::string             outcome;
+
+    while ( true )
+    {
+        QueryResult r = client.query("SELECT state, error_code FROM system.runtime.queries "
+                                     "WHERE query_id = ?", { queryId });
+        if ( ! r.rows.empty() )
+        {
+            const std::string state = r.rows[0][0].asString();
+            outcome = state + ( r.rows[0][1].isNull() ? "" : " " + r.rows[0][1].asString() );
+            if ( state == "FINISHED" || state == "FAILED" )
+                return outcome;
+        }
+        if ( Clock::now() > giveUp )
+            return outcome;
+        std::this_thread::sleep_for(milliseconds(200));
+    }
+}
+
+
+/** Runs fn, expecting a CancelledException. Returns it (nullopt if none). **/
+template <typename Fn>
+static std::optional<CancelledException>
+catchCancel ( const std::string & label, Fn fn )
+{
+    const Clock::time_point t0 = Clock::now();
+    try {
+        fn();
+        std::cout << "  " << label << ": no exception\n";
+    }
+    catch ( const CancelledException & ex ) {
+        std::cout << "  " << label << ": " << ex.what() << ", after " << since(t0) << " ms\n";
+        return ex;
+    }
+    catch ( const std::exception & ex ) {
+        std::cout << "  " << label << ": other exception: " << ex.what() << "\n";
+    }
+    return std::nullopt;
+}
+
+
+/** Check a cancelled statement: confirmed, and USER_CANCELED on the server. **/
+static void
+checkCancelled ( Client & client, const std::optional<CancelledException> & ex,
+                 CancelledException::Reason reason )
+{
+    CHECK(ex && ex->reason() == reason);
+    CHECK(ex && ! ex->queryId().empty());
+    CHECK(ex && ex->confirmed());
+
+    if ( ex && ! ex->queryId().empty() )
+    {
+        const std::string outcome = serverOutcome(client, ex->queryId());
+        std::cout << "    server: " << outcome << "\n";
+        CHECK(outcome == "FAILED USER_CANCELED");
+    }
+}
+
+
+/** `slow` has query_max_run_time=60s. **/
+static void
+testCancel ( Client & slow )
+{
+    using Reason = CancelledException::Reason;
+    using Cols   = std::vector<trino::Column>;
+
+    std::cout << "[session control] cancel(), queryTimeout, early stop\n";
+
+    // From another thread, during a long query.
+    {
+        After later(milliseconds(1500), [&slow] { slow.cancel(); });
+        const Clock::time_point t0 = Clock::now();
+
+        auto ex = catchCancel("cancel() at 1.5 s", [&] { slow.execute(kSlowQuery); });
+        CHECK(since(t0) < 1500 + 5000);
+        checkCancelled(slow, ex, Reason::Requested);
+    }
+
+    // Right after the POST, while queued. There is no hook for "the POST
+    // has completed", so a slow POST may still be in flight at 150 ms; then
+    // no query id has arrived and the outcome can't be confirmed.
+    {
+        After later(milliseconds(150), [&slow] { slow.cancel(); });
+
+        auto ex = catchCancel("cancel() at 150 ms", [&] { slow.execute(kSlowQuery); });
+        CHECK(ex && ex->reason() == Reason::Requested);
+        if ( ex && ex->queryId().empty() )
+            std::cout << "    (the cancel interrupted the POST itself)\n";
+        else
+            checkCancelled(slow, ex, Reason::Requested);
+    }
+
+    // From inside a RowHandler: noticed before the next page.
+    {
+        int  seen = 0;
+        auto ex   = catchCancel("cancel() in a RowHandler", [&] {
+            slow.query(kManyRows, [&] ( const Cols &, const Row & ) {
+                if ( ++seen == 1 )
+                    slow.cancel();
+                return true;
+            });
+        });
+        std::cout << "    rows seen: " << seen << "\n";
+        CHECK(seen >= 1);
+        checkCancelled(slow, ex, Reason::Requested);
+    }
+
+    // queryTimeout: thrown about 2 s in, plus the cancel round trip.
+    {
+        ClientOptions o = slow.options();
+        o.queryTimeout = milliseconds(2000);
+        slow.setOptions(o);
+
+        const Clock::time_point t0 = Clock::now();
+        auto ex   = catchCancel("queryTimeout 2 s", [&] { slow.execute(kSlowQuery); });
+        auto took = since(t0);
+
+        o.queryTimeout = milliseconds(0);
+        slow.setOptions(o);
+
+        CHECK(took >= 2000 && took < 2000 + 5000);
+        checkCancelled(slow, ex, Reason::Timeout);
+    }
+
+    // A RowHandler returning false: a normal return, and the statement is
+    // cancelled on the server (best effort, so checked there).
+    {
+        int         seen = 0;
+        QueryResult r    = slow.query(kManyRows, [&seen] ( const Cols &, const Row & ) {
+            return ++seen < 3;
+        });
+        const std::string outcome = serverOutcome(slow, r.queryId);
+        std::cout << "  RowHandler returns false: " << r.rows.size() << " rows, server: "
+                  << outcome << "\n";
+        CHECK(seen == 3);
+        CHECK(! r.queryId.empty());
+        CHECK(outcome == "FAILED USER_CANCELED");
+    }
+
+    // cancel() with nothing running is a no-op.
+    slow.cancel();
+    CHECK(slow.query("SELECT 1").rows.size() == 1);
+}
+
+
+static void
+testInsertCancel ( Client & slow, const Name & table )
+{
+    const std::string q = trino::quoteIdentifier(table);
+    std::cout << "[session control] insert() cancelled, table " << q << "\n";
+
+    slow.execute("CREATE TABLE " + q + " (id bigint, name varchar)");
+
+    // Between statements: the source cancels while producing row 2500, so
+    // two statements of 1000 rows committed and the third was never sent.
+    {
+        InsertOptions o;
+        o.maxRows = 1000;
+
+        int  n  = 0;
+        auto ex = catchInsertError("cancel() from the RowSource", [&] {
+            slow.insert(table, { "id", "name" }, [&] ( Params & row ) {
+                if ( n == 5000 )
+                    return false;
+                if ( n == 2500 )
+                    slow.cancel();
+                row = { n, "name-" + std::to_string(n) };
+                ++n;
+                return true;
+            }, o);
+        });
+        CHECK(ex && ex->cancelled().has_value());
+        CHECK(ex && ex->rowsInserted() == 2000);
+        CHECK(ex && ex->failedCount() == 0);
+        CHECK(ex && ! ex->outcomeUnknown());
+        CHECK(scalar(slow, "SELECT count(*) FROM " + q) == 2000);
+    }
+
+    // From another thread, most likely during the second of five 10,000-row
+    // statements (each takes about 1 s). Whichever way it lands, the
+    // exception must match what the server committed.
+    {
+        const int64_t before = scalar(slow, "SELECT count(*) FROM " + q);
+        int           n      = 0;
+
+        std::optional<InsertException> ex;
+        {
+            After later(milliseconds(1500), [&slow] { slow.cancel(); });
+            ex = catchInsertError("cancel() at 1.5 s", [&] {
+                slow.insert(table, { "id", "name" }, [&] ( Params & row ) {
+                    if ( n == 50000 )
+                        return false;
+                    row = { n, "name-" + std::to_string(n) };
+                    ++n;
+                    return true;
+                });
+            });
+        }
+        CHECK(ex && ex->cancelled().has_value());
+
+        if ( ex )
+        {
+            const int64_t added = scalar(slow, "SELECT count(*) FROM " + q) - before;
+            std::cout << "    server count +" << added << " ("
+                      << ( ex->failedCount() == 0 ? "between statements" : "during a statement" ) << ")\n";
+
+            // A write is never confirmed cancelled: Iceberg can commit it
+            // and Trino still reports USER_CANCELED (design §3.1).
+            if ( ex->failedCount() > 0 )
+                CHECK(ex->outcomeUnknown());
+
+            if ( ex->outcomeUnknown() )
+                CHECK(added == ex->rowsInserted() || added == ex->rowsInserted() + ex->failedCount());
+            else
+                CHECK(added == ex->rowsInserted());
+        }
+    }
+}
+
+
+static size_t
+appendBody ( char * data, size_t size, size_t count, void * out )
+{
+    static_cast<std::string *>(out)->append(data, size * count);
+    return size * count;
+}
+
+
+/** GET /v1/query/<id>?pruned=true, the QueryInfo JSON; "" on failure.
+  * The library doesn't expose it, so this uses libcurl directly.
+ **/
+static std::string
+fetchQueryInfo ( const Server & server, const std::string & queryId )
+{
+    std::string body;
+    CURL *      curl = curl_easy_init();
+    if ( curl == nullptr )
+        return body;
+
+    const std::string url  = server.uri + "/v1/query/" + queryId + "?pruned=true";
+    const std::string user = "X-Trino-User: " + server.user;
+    curl_slist *      hdrs = curl_slist_append(nullptr, user.c_str());
+
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
+    curl_easy_setopt(curl, CURLOPT_HTTPAUTH, CURLAUTH_BASIC);
+    curl_easy_setopt(curl, CURLOPT_USERNAME, server.user.c_str());
+    curl_easy_setopt(curl, CURLOPT_PASSWORD, server.password.c_str());
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, appendBody);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 30000L);
+
+    const CURLcode rc   = curl_easy_perform(curl);
+    long           code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+
+    curl_slist_free_all(hdrs);
+    curl_easy_cleanup(curl);
+
+    if ( rc != CURLE_OK || code != 200 )
+    {
+        std::cout << "    GET /v1/query/" << queryId << " failed: " << curl_easy_strerror(rc)
+                  << ", HTTP " << code << "\n";
+        return "";
+    }
+    return body;
+}
+
+
+static void
+testClientHeaders ( const Server & server, const std::string & tag )
+{
+    std::cout << "[session control] client headers\n";
+
+    ClientOptions o;
+    o.source     = "trinocpp-it";
+    o.clientTags = { "it-a", "it-b" };
+    o.clientInfo = "info " + tag;
+    o.traceToken = "tok-" + tag;
+
+    Client c(server.uri, "system", "runtime", server.user, server.password, o);
+
+    // Source: in system.runtime.queries. Tags, client info and trace token
+    // only in the query info.
+    const std::string id = c.query("SELECT 1").queryId;
+    QueryResult       r  = c.query("SELECT source FROM system.runtime.queries WHERE query_id = ?", { id });
+    CHECK(r.rows.size() == 1 && r.rows[0][0].asString() == "trinocpp-it");
+
+    const std::string info = fetchQueryInfo(server, id);
+    auto has = [&info] ( const std::string & s ) { return info.find(s) != std::string::npos; };
+
+    std::cout << "  query info: " << info.size() << " bytes; tags " << has("\"it-a\"") << has("\"it-b\"")
+              << ", client info " << has("\"info " + tag + "\"")
+              << ", trace token " << has("\"tok-" + tag + "\"") << "\n";
+    CHECK(has("\"clientTags\"") && has("\"it-a\"") && has("\"it-b\""));
+    CHECK(has("\"clientInfo\"") && has("\"info " + tag + "\""));
+    CHECK(has("\"traceToken\"") && has("\"tok-" + tag + "\""));
+
+    // Time zone.
+    ClientOptions tz;
+    tz.timeZone = "Asia/Tokyo";
+    c.setOptions(tz);
+    r = c.query("SELECT current_timezone()");
+    CHECK(r.rows.size() == 1 && r.rows[0][0].asString() == "Asia/Tokyo");
+
+    tz.timeZone = "Not/AZone";
+    c.setOptions(tz);
+    CHECK(expectQueryError("invalid time zone", [&] { c.query("SELECT 1"); }) == "NOT_SUPPORTED");
+
+    // PARAMETRIC_DATETIME off and on (design §3.4).
+    const std::string dt = "SELECT TIMESTAMP '2026-01-02 03:04:05.123456789', TIME '01:02:03.123456', "
+                           "TIMESTAMP '2026-01-02 03:04:05.123456 UTC', TIMESTAMP '2026-01-02 03:04:05', "
+                           "CAST(TIMESTAMP '2026-01-02 03:04:05.1' AS timestamp(3))";
+
+    using Strings = std::vector<std::string>;
+    auto run = [&] ( bool parametric, Strings & types, Strings & values ) {
+        ClientOptions p;
+        p.parametricDatetime = parametric;
+        c.setOptions(p);
+
+        QueryResult res = c.query(dt);
+        for ( size_t i = 0; i < res.columns.size(); ++i )
+        {
+            types.push_back(res.columns[i].type);
+            values.push_back(res.rows.at(0).at(i).text());
+        }
+    };
+
+    Strings types, values;
+    run(false, types, values);
+    CHECK(types == Strings({ "timestamp", "time", "timestamp with time zone", "timestamp", "timestamp" }));
+    CHECK(values == Strings({ "2026-01-02 03:04:05.123", "01:02:03.123", "2026-01-02 03:04:05.123 UTC",
+                              "2026-01-02 03:04:05.000", "2026-01-02 03:04:05.100" }));
+
+    types.clear();
+    values.clear();
+    run(true, types, values);
+    CHECK(types == Strings({ "timestamp(9)", "time(6)", "timestamp(6) with time zone",
+                             "timestamp(0)", "timestamp(3)" }));
+    CHECK(values == Strings({ "2026-01-02 03:04:05.123456789", "01:02:03.123456",
+                              "2026-01-02 03:04:05.123456 UTC", "2026-01-02 03:04:05",
+                              "2026-01-02 03:04:05.100" }));
+
+    // Connection reuse: logged, not asserted.
+    c.setOptions(ClientOptions{});
+    Clock::time_point t0 = Clock::now();
+    for ( int i = 0; i < 20; ++i )
+        c.query("SELECT 1");
+    const long long reused = since(t0);
+
+    t0 = Clock::now();
+    for ( int i = 0; i < 20; ++i )
+    {
+        Client fresh(server.uri, "system", "runtime", server.user, server.password);
+        fresh.query("SELECT 1");
+    }
+    std::cout << "  20 x SELECT 1: " << reused << " ms on one client, " << since(t0)
+              << " ms with a new client each\n";
+}
+
+
+static void
+testTransactions ( Client & client, const Name & table )
+{
+    const std::string q = trino::quoteIdentifier(table);
+    std::cout << "[session control] transactions, table " << q << "\n";
+
+    client.execute("CREATE TABLE " + q + " (id bigint)");
+    CHECK(client.transactionId().empty());
+
+    // START / SELECT / COMMIT.
+    client.execute("START TRANSACTION");
+    std::cout << "  started " << client.transactionId() << "\n";
+    CHECK(! client.transactionId().empty());
+    CHECK(scalar(client, "SELECT count(*) FROM " + q) == 0);
+    client.execute("COMMIT");
+    CHECK(client.transactionId().empty());
+
+    // Iceberg only writes in auto-commit: the INSERT aborts the
+    // transaction, the COMMIT then fails and ends it.
+    client.execute("START TRANSACTION");
+    std::string err = expectQueryError("INSERT in a transaction", [&] {
+        client.execute("INSERT INTO " + q + " VALUES 1");
+    });
+    CHECK(err == "AUTOCOMMIT_WRITE_CONFLICT");
+    CHECK(! client.transactionId().empty());
+
+    err = expectQueryError("COMMIT after the conflict", [&] { client.execute("COMMIT"); });
+    CHECK(err == "TRANSACTION_ALREADY_ABORTED");
+    CHECK(client.transactionId().empty());
+
+    // Back in auto-commit: writes work again.
+    client.execute("INSERT INTO " + q + " VALUES 1");
+    CHECK(scalar(client, "SELECT count(*) FROM " + q) == 1);
+
+    // START / ROLLBACK.
+    client.execute("START TRANSACTION");
+    CHECK(! client.transactionId().empty());
+    client.execute("ROLLBACK");
+    CHECK(client.transactionId().empty());
+}
+
+
+/** The server-side limit, for comparison with queryTimeout. **/
+static void
+testServerTimeLimit ( const Server & server )
+{
+    std::cout << "[session control] server-side query_max_run_time\n";
+
+    Client c(server.uri, "system", "runtime", server.user, server.password);
+    c.setSessionProperty("query_max_run_time", "2s");
+
+    const Clock::time_point t0 = Clock::now();
+    const std::string err = expectQueryError("query_max_run_time 2s", [&] { c.execute(kSlowQuery); });
+    std::cout << "    after " << since(t0) << " ms\n";
+    CHECK(err == "EXCEEDED_TIME_LIMIT");
+}
+
+
 int
 main ( )
 {
@@ -1189,6 +1664,9 @@ main ( )
     std::cout << "trino-query " << Client::Version << " against " << uri
               << " as " << user << "\n";
 
+    // Before any thread exists; fetchQueryInfo() uses libcurl directly.
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+
     try {
         Client client(uri, catalog, schema, user, password);
         testQueries(client);
@@ -1212,6 +1690,17 @@ main ( )
         testInsertErrors(client, name("_f"), name("_nosuch"));
         testInsertMixedCase(client, { catalog, schema, mixed });
         testMaintenance(client, name("_m"), name("_u"), name("_nosuch"));
+
+        // Every slow statement runs here, bounded by the server too.
+        Client slow(uri, catalog, schema, user, password);
+        slow.setSessionProperty("query_max_run_time", "60s");
+
+        const Server server { uri, user, password };
+        testCancel(slow);
+        testInsertCancel(slow, name("_ic"));
+        testClientHeaders(server, base);
+        testTransactions(client, name("_tx"));
+        testServerTimeLimit(server);
     }
     catch ( const std::exception & ex ) {
         ++g_failures;
@@ -1224,7 +1713,7 @@ main ( )
         cleanup.execute("DROP TABLE IF EXISTS " + t + "_ctas");
         cleanup.execute("DROP TABLE IF EXISTS " + t);
         cleanup.execute("DROP TABLE IF EXISTS " + t + "_p");
-        for ( const char * suffix : { "_ins", "_kinds", "_utf", "_f", "_m", "_u" } )
+        for ( const char * suffix : { "_ins", "_kinds", "_utf", "_f", "_m", "_u", "_ic", "_tx" } )
             cleanup.execute("DROP TABLE IF EXISTS " + t + suffix);
         cleanup.execute("DROP TABLE IF EXISTS "
                         + trino::quoteIdentifier({ catalog, schema, mixed }));
@@ -1232,6 +1721,8 @@ main ( )
     catch ( const std::exception & ex ) {
         std::cerr << "cleanup failed: " << ex.what() << "\n";
     }
+
+    curl_global_cleanup();
 
     std::cout << ( g_checks - g_failures ) << "/" << g_checks << " checks passed\n";
     return g_failures == 0 ? 0 : 1;

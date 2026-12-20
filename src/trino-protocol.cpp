@@ -3,6 +3,7 @@
 #include <tcajson/JSON.h>
 
 #include <algorithm>
+#include <cstring>
 #include <utility>
 
 namespace trino {
@@ -192,8 +193,6 @@ parseRows ( const JsonType * item, Page & page )
   * changed client state that this client can't carry yet.
  **/
 const char * const kUnsupportedStateHeaders[] = {
-    "X-Trino-Started-Transaction-Id",
-    "X-Trino-Clear-Transaction-Id",
     "X-Trino-Set-Role",
     "X-Trino-Set-Path",
     "X-Trino-Set-Authorization-User",
@@ -323,7 +322,8 @@ SessionUpdate::empty() const
 {
     return ! setCatalog && ! setSchema && setSession.empty()
         && clearSession.empty() && addedPrepare.empty()
-        && deallocatedPrepare.empty() && unsupported.empty();
+        && deallocatedPrepare.empty() && ! startedTransaction
+        && ! clearTransaction && unsupported.empty();
 }
 
 
@@ -339,11 +339,16 @@ SessionUpdate::empty() const
   * X-Trino-Deallocated-Prepare is "name[,name...]", every part URL-encoded
   * (so a ',' or '=' inside one is %-escaped).
   *
+  * X-Trino-Started-Transaction-Id (START TRANSACTION) and
+  * X-Trino-Clear-Transaction-Id (COMMIT, ROLLBACK): the later one wins.
+  *
   * @throws ProtocolException for an X-Trino-Set-Session or
   *         X-Trino-Clear-Session header whose property name isn't valid
   *         (see isValidSessionName()), a malformed %-escape in a
-  *         session value or prepared-statement header, or a prepare
-  *         header with an empty name or (when added) no '='.
+  *         session value or prepared-statement header, a prepare
+  *         header with an empty name or (when added) no '=', or a
+  *         started transaction id that is empty or has control
+  *         characters.
  **/
 void
 applyHeader ( SessionUpdate & update, const std::string & line )
@@ -420,6 +425,24 @@ applyHeader ( SessionUpdate & update, const std::string & line )
             eraseValue(update.deallocatedPrepare, stmt);
             update.deallocatedPrepare.push_back(stmt);
         }
+    }
+    else if ( name == "x-trino-started-transaction-id" )
+    {
+        // Sent back in X-Trino-Transaction-Id, so it must be a safe value.
+        const bool control = std::any_of(value.begin(), value.end(), [] ( char c ) {
+            return static_cast<unsigned char>(c) < 0x20 || c == 0x7f;
+        });
+        if ( value.empty() || control )
+            throw ProtocolException("Trino response: X-Trino-Started-Transaction-Id has an invalid id '" +
+                                    value + "'");
+
+        update.startedTransaction = value;
+        update.clearTransaction   = false;
+    }
+    else if ( name == "x-trino-clear-transaction-id" )
+    {
+        update.startedTransaction.reset();
+        update.clearTransaction = true;
     }
     else
     {
@@ -523,6 +546,89 @@ preparedStatementHeader ( const std::map<std::string, std::string> & prepared )
 }
 
 
+// ── Client headers ────────────────────────────────────────────────────────────
+
+namespace {
+
+void
+checkHeaderValue ( const char * field, const std::string & value )
+{
+    if ( value.find_first_of(std::string("\r\n\0", 3)) != std::string::npos )
+        throw std::invalid_argument(std::string("ClientOptions: ") + field +
+                                    " contains a CR, LF or NUL character");
+}
+
+} // namespace
+
+
+/** @throws std::invalid_argument if a header value in `options` contains
+  *         CR, LF or NUL (which would break the header), or a client tag
+  *         is empty or contains ',' (the tag separator).
+ **/
+void
+validateHeaderOptions ( const ClientOptions & options )
+{
+    checkHeaderValue("source",     options.source);
+    checkHeaderValue("clientInfo", options.clientInfo);
+    checkHeaderValue("traceToken", options.traceToken);
+    checkHeaderValue("timeZone",   options.timeZone);
+    checkHeaderValue("language",   options.language);
+
+    for ( const auto & tag : options.clientTags )
+    {
+        if ( tag.empty() )
+            throw std::invalid_argument("ClientOptions: clientTags has an empty tag");
+        if ( tag.find(',') != std::string::npos )
+            throw std::invalid_argument("ClientOptions: client tag '" + tag + "' contains ','");
+        checkHeaderValue("clientTags", tag);
+    }
+}
+
+
+/** The identification and session headers for `options`, as "Name: value"
+  * lines: X-Trino-Source, -Client-Tags, -Client-Info, -Trace-Token,
+  * -Time-Zone, -Language and -Client-Capabilities. An empty option sends
+  * no header. The options must have passed validateHeaderOptions().
+  *
+  * X-Trino-Transaction-Id is always sent: `transactionId`, or NONE outside
+  * a transaction. Without it Trino refuses START TRANSACTION
+  * (INCOMPATIBLE_CLIENT).
+ **/
+std::vector<std::string>
+requestHeaders ( const ClientOptions & options, const std::string & transactionId )
+{
+    std::vector<std::string> out;
+
+    auto add = [&out] ( const char * name, const std::string & value )
+    {
+        if ( ! value.empty() )
+            out.push_back(std::string(name) + ": " + value);
+    };
+
+    std::string tags;
+    for ( const auto & tag : options.clientTags )
+    {
+        if ( ! tags.empty() )
+            tags += ',';
+        tags += tag;
+    }
+
+    add("X-Trino-Source",      options.source);
+    add("X-Trino-Client-Tags", tags);
+    add("X-Trino-Client-Info", options.clientInfo);
+    add("X-Trino-Trace-Token", options.traceToken);
+    add("X-Trino-Time-Zone",   options.timeZone);
+    add("X-Trino-Language",    options.language);
+
+    if ( options.parametricDatetime )
+        out.push_back("X-Trino-Client-Capabilities: PARAMETRIC_DATETIME");
+
+    out.push_back("X-Trino-Transaction-Id: " + ( transactionId.empty() ? std::string("NONE")
+                                                                         : transactionId ));
+    return out;
+}
+
+
 /** Remove trailing whitespace, then at most one trailing ';', then any
   * whitespace before it. Trino rejects a statement ending in ';'.
  **/
@@ -545,6 +651,53 @@ stripTrailingSemicolon ( const std::string & sql )
     }
 
     return sql.substr(0, end + 1);
+}
+
+
+/** True if `sql` is a COMMIT statement ("COMMIT [WORK]"): its first word,
+  * after whitespace and -- or block comments, is COMMIT in any case.
+ **/
+bool
+isCommitStatement ( const std::string & sql )
+{
+    const char * ws  = " \t\r\n\f\v";
+    size_t       pos = 0;
+
+    while ( true )
+    {
+        pos = sql.find_first_not_of(ws, pos);
+        if ( pos == std::string::npos )
+            return false;
+
+        if ( sql.compare(pos, 2, "--") == 0 )
+        {
+            pos = sql.find('\n', pos);
+            if ( pos == std::string::npos )
+                return false;
+        }
+        else if ( sql.compare(pos, 2, "/*") == 0 )
+        {
+            pos = sql.find("*/", pos + 2);
+            if ( pos == std::string::npos )
+                return false;
+            pos += 2;
+        }
+        else
+            break;
+    }
+
+    const std::string word = "commit";
+    if ( toLower(sql.substr(pos, word.size())) != word )
+        return false;
+
+    // The word must end there: COMMITTED or commit_log is not COMMIT.
+    const size_t after = pos + word.size();
+    if ( after == sql.size() )
+        return true;
+
+    return ( sql[after] != '\0' && std::strchr(" \t\r\n\f\v;", sql[after]) != nullptr )
+        || sql.compare(after, 2, "--") == 0
+        || sql.compare(after, 2, "/*") == 0;
 }
 
 
@@ -625,6 +778,50 @@ parsePage ( const std::string & body, bool withRows )
     page.updateCount = intField(root, "updateCount", "");
 
     return page;
+}
+
+
+/** How a query ended, from a GET /v1/query/<id> body (QueryInfo; only the
+  * top-level "state", "errorCode" and "updateType" are read, so
+  * ?pruned=true is enough).
+  *
+  * A write (any statement with an "updateType": INSERT, CTAS, DELETE,
+  * ALTER TABLE EXECUTE, CALL, DDL, ...) is never reported as cancelled:
+  * Trino can commit it (e.g. an Iceberg INSERT while FINISHING) and still
+  * end the query FAILED with USER_CANCELED.
+  *
+  * @return  true for a read that ended FAILED with USER_CANCELED; false for
+  *          FINISHED, any other failure, or a cancelled write; nullopt
+  *          while the query hasn't reached a final state yet.
+  * @throws ProtocolException  for a body that isn't a QueryInfo object.
+ **/
+std::optional<bool>
+queryInfoCancelled ( const std::string & body )
+{
+    tcajson::JSON doc;
+
+    if ( ! doc.parse(body) || doc.getRootType() != tcajson::JSON_OBJECT )
+        throw ProtocolException("Trino query info is not a JSON object: " + snippet(body));
+
+    const JsonObject &  root  = doc.json();
+    const std::string   state = stringField(root, "state", "");
+
+    if ( state.empty() )
+        throw ProtocolException("Trino query info has no 'state': " + snippet(body));
+
+    if ( state == "FINISHED" )
+        return false;
+    if ( state != "FAILED" )
+        return std::nullopt;
+
+    const JsonType * code = root["errorCode"];
+    if ( ! isType(code, tcajson::JSON_OBJECT) )
+        return false;
+
+    if ( stringField(*static_cast<const JsonObject*>(code), "name", "errorCode.") != "USER_CANCELED" )
+        return false;
+
+    return stringField(root, "updateType", "").empty();
 }
 
 

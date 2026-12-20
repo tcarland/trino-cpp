@@ -102,6 +102,7 @@ tcmake_add_library(trino-query
                     src/trino-param.cpp
                     src/trino-insert.cpp
                     src/trino-maintenance.cpp
+                    src/trino-transport.cpp
     PUBLIC_INCLUDES include
     TYPE            STATIC
 )
