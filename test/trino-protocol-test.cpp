@@ -11,6 +11,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <optional>
@@ -21,6 +22,10 @@
 #include <vector>
 
 using trino::Column;
+using trino::Client;
+using trino::InsertException;
+using trino::InsertOptions;
+using trino::InsertResult;
 using trino::Param;
 using trino::Params;
 using trino::ProtocolException;
@@ -1343,6 +1348,205 @@ testInsertBuilderLines()
 }
 
 
+// ── Client::insert (design-bulk-insert.md §5.1-5.5) ───────────────────────
+
+/** Run `f`, which must throw InsertException; returns it, or nullopt (a
+  * failed check) if it threw something else or nothing.
+ **/
+static std::optional<InsertException>
+catchInsert ( const std::function<void ( )> & f )
+{
+    ++g_checks;
+    try {
+        f();
+    }
+    catch ( const InsertException & ex ) {
+        return ex;
+    }
+    catch ( const std::exception & ex ) {
+        std::cerr << "expected InsertException, got: " << ex.what() << "\n";
+    }
+    ++g_failures;
+    std::cerr << "expected InsertException\n";
+    return std::nullopt;
+}
+
+
+static bool
+contains ( const std::string & s, const std::string & part )
+{
+    return s.find(part) != std::string::npos;
+}
+
+
+static void
+testInsertException()
+{
+    QueryException qe("line 4:5: '2026-13-45' is not a valid DATE literal",
+                      "q1", "INVALID_LITERAL", 2, "USER_ERROR", 4, 5);
+    InsertResult   committed{ 20000, 2, { "a", "b" } };
+
+    InsertException e1("INVALID_LITERAL: " + qe.message(), committed, 20000, 10000, 20002, false, qe);
+    CHECK(std::string(e1.what())
+          == "insert failed at rows 20000-29999 (20000 rows committed): INVALID_LITERAL: "
+             "line 4:5: '2026-13-45' is not a valid DATE literal (row 20002)");
+    CHECK(e1.rowsInserted() == 20000);
+    CHECK(e1.result().statements == 2);
+    CHECK(e1.result().queryIds.size() == 2);
+    CHECK(e1.failedRow() == 20000);
+    CHECK(e1.failedCount() == 10000);
+    CHECK(e1.row() == 20002);
+    CHECK(! e1.outcomeUnknown());
+    CHECK(e1.queryError().has_value());
+    CHECK(e1.queryError()->errorName() == "INVALID_LITERAL");
+    CHECK(e1.queryError()->line() == 4);
+
+    const trino::TrinoException & base = e1;
+    CHECK(contains(base.what(), "20000 rows committed"));
+
+    InsertException e2("libcurl error: x", InsertResult{}, 0, 5, -1, true);
+    CHECK(std::string(e2.what())
+          == "insert failed at rows 0-4 (0 rows committed; the failed statement may "
+             "have committed too): libcurl error: x");
+    CHECK(e2.outcomeUnknown());
+    CHECK(! e2.queryError());
+    CHECK(e2.row() == -1);
+
+    // A problem found before sending, and a one-row statement.
+    InsertException e3("row has 1 values; expected 2", InsertResult{}, 7, 0, 7, false);
+    CHECK(std::string(e3.what())
+          == "insert failed at row 7 (0 rows committed): row has 1 values; expected 2");
+    InsertException e4("X: y", InsertResult{}, 3, 1, 3, false);
+    CHECK(std::string(e4.what()) == "insert failed at row 3 (0 rows committed): X: y");
+}
+
+
+static void
+testInsertValidation()
+{
+    // Nothing listens on port 1: every check below must fail before a
+    // request, except the last two, which show the transport failure path.
+    Client c("http://127.0.0.1:1", "iceberg", "default");
+
+    const std::vector<std::string>   cols  = { "id", "name" };
+    const std::vector<Params>        good  = { { 1, "a" }, { 2, "b" } };
+    InsertOptions                    zero;
+    InsertOptions                    tiny;
+    zero.maxRows  = 0;
+    tiny.maxChars = 10;
+
+    // Vector rows: widths are checked up front.
+    CHECK_THROWS(std::invalid_argument, c.insert({ "t" }, cols, { { 1, "a" }, { 2 } }));
+    CHECK_THROWS(std::invalid_argument, c.insert({ "t" }, cols, { { 1, "a" }, { 2, "b", 3 } }));
+    CHECK_THROWS(std::invalid_argument, c.insert({ "t" }, {}, { { 1, "a" }, { 2 } }));
+    CHECK_THROWS(std::invalid_argument, c.insert({ "t" }, {}, { Params{}, Params{} }));
+
+    // Names and options, even with no rows.
+    CHECK_THROWS(std::invalid_argument, c.insert({}, cols, good));
+    CHECK_THROWS(std::invalid_argument, c.insert({ "s", "" }, cols, good));
+    CHECK_THROWS(std::invalid_argument, c.insert({ "t" }, { "id", "" }, good));
+    CHECK_THROWS(std::invalid_argument, c.insert({ "t" }, cols, good, zero));
+    CHECK_THROWS(std::invalid_argument, c.insert({ "t" }, cols, std::vector<Params>{}, zero));
+    CHECK_THROWS(std::invalid_argument, c.insert({ "t" }, cols, good, tiny));
+
+    // No rows: nothing sent.
+    InsertResult none = c.insert({ "t" }, cols, std::vector<Params>{});
+    CHECK(none.rows == 0);
+    CHECK(none.statements == 0);
+    CHECK(none.queryIds.empty());
+
+    int calls = 0;
+    none = c.insert({ "t" }, cols, [&calls] ( Params & ) { ++calls; return false; });
+    CHECK(calls == 1);
+    CHECK(none.rows == 0);
+
+    // RowSource: name/option checks come before the source is called.
+    calls = 0;
+    auto counting = [&calls] ( Params & row ) { ++calls; row = { 1, "a" }; return calls < 3; };
+    CHECK_THROWS(std::invalid_argument, c.insert({ "t" }, cols, counting, zero));
+    CHECK_THROWS(std::invalid_argument, c.insert({ "" }, cols, counting));
+    CHECK(calls == 0);
+    CHECK_THROWS(std::invalid_argument, c.insert({ "t" }, cols, trino::RowSource{}));
+
+    // The source's row is empty on each call.
+    bool alwaysEmpty = true;
+    calls = 0;
+    auto checking = [&] ( Params & row ) {
+        alwaysEmpty = alwaysEmpty && row.empty();
+        row = { 1 };
+        return ++calls < 3;
+    };
+    (void)catchInsert([&] { c.insert({ "t" }, { "id" }, checking); });   // ends in a transport failure
+    CHECK(alwaysEmpty);
+    CHECK(calls == 3);
+
+    // RowSource: a wrong width is found when the row arrives; nothing queued is sent.
+    calls = 0;
+    auto ragged = [&calls] ( Params & row ) {
+        row = calls == 0 ? Params{ 1, "a" } : Params{ 2 };
+        return ++calls <= 2;
+    };
+    if ( auto ex = catchInsert([&] { c.insert({ "t" }, cols, ragged); }) )
+    {
+        CHECK(ex->rowsInserted() == 0);
+        CHECK(ex->failedRow() == 1);
+        CHECK(ex->failedCount() == 0);
+        CHECK(ex->row() == 1);
+        CHECK(! ex->outcomeUnknown());
+        CHECK(! ex->queryError());
+        CHECK(contains(ex->what(), "row has 1 values; expected 2"));
+    }
+
+    // No column list: the first row sets the width; an empty one is an error.
+    if ( auto ex = catchInsert([&] { c.insert({ "t" }, {}, [] ( Params & ) { return true; }); }) )
+    {
+        CHECK(ex->row() == 0);
+        CHECK(contains(ex->what(), "no values"));
+    }
+
+    // A row larger than maxChars: InsertException at that row, even with a
+    // row queued before it (header 28 + "\n(1)" 4 = 32 <= 40).
+    InsertOptions small;
+    small.maxChars = 40;
+    if ( auto ex = catchInsert([&] { c.insert({ "t" }, { "a" }, { { 1 }, { std::string(100, 'x') } }, small); }) )
+    {
+        CHECK(ex->rowsInserted() == 0);
+        CHECK(ex->row() == 1);
+        CHECK(ex->failedCount() == 0);
+        CHECK(! ex->outcomeUnknown());
+        CHECK(contains(ex->what(), "doesn't fit"));
+    }
+
+    // Exceptions from the source pass through unchanged.
+    CHECK_THROWS(std::domain_error,
+                 c.insert({ "t" }, cols, [] ( Params & ) -> bool { throw std::domain_error("src"); }));
+
+    // Transport failure: the statement was sent, so its outcome is unknown.
+    if ( auto ex = catchInsert([&] { c.insert({ "t" }, cols, good); }) )
+    {
+        CHECK(ex->outcomeUnknown());
+        CHECK(ex->rowsInserted() == 0);
+        CHECK(ex->result().statements == 0);
+        CHECK(ex->failedRow() == 0);
+        CHECK(ex->failedCount() == 2);
+        CHECK(ex->row() == -1);
+        CHECK(! ex->queryError());
+        CHECK(contains(ex->what(), "insert failed at rows 0-1"));
+    }
+
+    InsertOptions one;
+    one.maxRows = 1;
+    int batches = 0;
+    one.onBatch = [&batches] ( const InsertResult & ) { ++batches; };
+    if ( auto ex = catchInsert([&] { c.insert({ "t" }, cols, good, one); }) )
+    {
+        CHECK(ex->failedCount() == 1);
+        CHECK(contains(ex->what(), "insert failed at row 0 "));
+    }
+    CHECK(batches == 0);
+}
+
+
 // ----------------------------------------------------------------------
 
 int
@@ -1379,6 +1583,8 @@ main()
     testInsertBuilderSql();
     testInsertBuilderLimits();
     testInsertBuilderLines();
+    testInsertException();
+    testInsertValidation();
 
     std::cout << (g_checks - g_failures) << "/" << g_checks << " checks passed\n";
     return g_failures == 0 ? 0 : 1;

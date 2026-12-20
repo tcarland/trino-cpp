@@ -310,11 +310,16 @@ What causes each kind of failure:
 | Transport or HTTP error while the statement ran | `InsertException` | empty; `what()` has the cause | -1 | **true** |
 | `ProtocolException` (unreadable response) | `InsertException` | empty | -1 | **true** |
 | Wrong number of values in a vector row | `std::invalid_argument` before anything is sent | | | |
-| Wrong number of values from a `RowSource`, or a single row larger than `maxChars` | `InsertException` (earlier statements may have committed) | empty | the row | false |
+| Wrong number of values from a `RowSource`, or a single row larger than `maxChars` | `InsertException` (earlier statements may have committed; rows queued for the next statement are not sent) | empty | the row | false |
 | Exception thrown by the `RowSource` or `onBatch` | passes through unchanged | | | |
 
+For the problems found before sending (the `RowSource` and size rows),
+no statement failed, so `failedRow()` is the row and `failedCount()` is
+0. In every case the resume point is `rowsInserted()`.
+
 The `InsertException` message reads like
-`insert failed at rows 20000-29999 (20000 rows committed): INVALID_LITERAL: line 4:5: '2026-13-45' is not a valid DATE literal (row 20002)`.
+`insert failed at rows 20000-29999 (20000 rows committed): INVALID_LITERAL: line 4:5: '2026-13-45' is not a valid DATE literal (row 20002)`;
+when the outcome is unknown it says `(... rows committed; the failed statement may have committed too)`.
 
 `outcomeUnknown()`: if the connection fails after the statement was
 submitted, the coordinator may still finish the `INSERT`. Trino abandons a
