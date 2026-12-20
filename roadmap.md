@@ -185,6 +185,13 @@ approach for millions of rows: write files to object storage, then run
 
 ### 5. Session control, timeouts, and cancellation
 
+**Status: design accepted** on branch `tca060`, targeting 0.6.0.
+**Design doc:** [`design-session-control.md`](docs/design-session-control.md).
+Probing Trino 484 showed that a cancel is `DELETE <nextUri>` and that
+reusing one connection is about 5× faster for short queries over HTTPS.
+Transactions work once the client sends `X-Trino-Transaction-Id`, but the
+Iceberg catalog rejects writes inside them.
+
 - **Cancellation:** `cancel()` sends an HTTP DELETE to the current
   `nextUri`. Add a destructor or RAII guard so abandoned queries stop
   running on the cluster.
