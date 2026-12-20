@@ -458,6 +458,166 @@ client.execute("DEALLOCATE PREPARE by_cust");
   `EXECUTE`. For one-off values, `query(sql, params)` is simpler and needs
   no client state.
 
+#### Inserting rows
+
+`insert()` loads rows with multi-row `INSERT INTO ... VALUES` statements.
+The table and column names are given as parts and quoted for you; values
+are `trino::Param`s, written as literals exactly as for parameters above:
+
+```cpp
+std::vector<trino::Params> rows = {
+    { 1, "a", trino::Param::date("2026-01-02") },
+    { 2, "b", nullptr },
+};
+trino::InsertResult r = client.insert({ "iceberg", "web", "events" },
+                                      { "id", "name", "day" }, rows);
+
+// r.rows       -> rows inserted
+// r.statements -> INSERT statements run
+// r.queryIds   -> one per statement
+```
+
+- `table` is `{ "t" }`, `{ "schema", "t" }` or `{ "catalog", "schema", "t" }`;
+  shorter names use the client's current catalog and schema.
+- An empty column list omits it, so each row gives every table column in
+  table order.
+- Trino checks the value types: use `Param::date()`, `timestamp()`,
+  `decimal()` etc. for those columns. A plain string into a `date` column
+  fails with `TYPE_MISMATCH`.
+- Rows of the wrong width, bad names and bad options throw
+  `std::invalid_argument` before anything is sent. No rows sends nothing.
+
+For input that doesn't fit in memory, pass a `trino::RowSource` instead
+of a vector. It fills one row per call and returns `false` at the end;
+only one statement's rows are held at a time:
+
+```cpp
+int64_t     n = 0;
+std::string line;
+client.insert({ "t" }, { "id", "line" }, [&] ( trino::Params & row ) {
+    if ( ! std::getline(in, line) )
+        return false;
+    row = { n++, line };
+    return true;
+});
+```
+
+**Batching and tuning.** Rows are packed into statements of at most
+`InsertOptions::maxRows` rows (default 10,000) and `maxChars` UTF-16
+units (default 1,000,000, Trino's `query.max-length`), run one at a time
+in input order through `execute()`. `onBatch` reports progress after each
+statement commits:
+
+```cpp
+trino::InsertOptions opts;
+opts.maxRows = 5000;
+opts.onBatch = [] ( const trino::InsertResult & r ) {
+    std::cerr << r.rows << " rows in " << r.statements << " statements\n";
+};
+client.insert(table, columns, rows, opts);
+```
+
+On Iceberg, each `INSERT` is a separate commit with a fixed cost of about
+0.4 s on our test server, so larger batches are faster: 25,000 rows took 3
+statements and about 4.4 s (roughly 5,700 rows/s). `maxRows` is the
+tuning knob; `maxChars` only needs lowering if the server's
+`query.max-length` is lower than the default. Each statement also adds a
+snapshot and new data files, which is what table maintenance (below)
+cleans up.
+
+**Failures and resuming.** Each statement commits on its own, so a
+failure part-way leaves the earlier statements committed. `insert()` then
+throws `trino::InsertException`:
+
+| Method | Meaning |
+|---|---|
+| `rowsInserted()` | Rows committed; resume from this input index. |
+| `failedRow()`, `failedCount()` | The rows of the statement that failed. `failedCount()` is 0 for a problem found before sending. |
+| `row()` | The input row at fault when known (a bad literal such as `Param::date("2026-13-45")`, a `RowSource` row of the wrong width, a row larger than `maxChars`); otherwise -1. |
+| `outcomeUnknown()` | The connection failed while a statement ran, so it may have committed. Check the table before resuming. |
+| `queryError()` | The server's `QueryException`, if any. Its line and column refer to the generated `INSERT`. |
+| `result()` | The committed statements' `InsertResult`. |
+
+```cpp
+try {
+    client.insert(table, columns, rows);
+}
+catch ( const trino::InsertException & ex ) {
+    // e.g. "insert failed at rows 10-19 (10 rows committed): INVALID_LITERAL: ... (row 13)"
+    if ( ! ex.outcomeUnknown() ) {
+        // fix or drop rows[ex.row()], then send rows from ex.rowsInserted() on
+    }
+}
+```
+
+**Very large loads.** `INSERT ... VALUES` goes through the coordinator, so
+at the rate above a million rows takes about 3 minutes. For much larger
+loads, write files (e.g. Parquet) to object storage and load them with
+`INSERT ... SELECT` or `CREATE TABLE ... AS SELECT` from an external
+table, or register them with `iceberg::addFiles()`.
+
+#### Table maintenance
+
+`executeTableProcedure()` runs `ALTER TABLE <table> EXECUTE
+<procedure>(<name> => <value>, ...) [WHERE ...]` and returns its metrics.
+Table procedures can't take bound parameters, so the arguments are written
+as `Param` literals; the table is quoted and the procedure name must be
+`[A-Za-z_][A-Za-z0-9_]*`. `where` is put in the SQL unquoted, so it must be
+trusted.
+
+```cpp
+trino::ProcedureResult p = client.executeTableProcedure(
+    { "web", "events" }, "optimize", { { "file_size_threshold", "128MB" } });
+
+// p.queryId -> Trino query ID
+// p.metrics -> metric_name -> metric_value, e.g. { "rewritten_data_files_count": 10, ... }
+// p.result  -> the full QueryResult
+```
+
+The `trino::iceberg` namespace wraps all eight Iceberg procedures. None of
+them runs automatically; call them after loading, e.g. once a batch job
+finishes:
+
+| Function | Procedure | Metrics (Trino 484) |
+|---|---|---|
+| `optimize(client, table, { threshold, where })` | Compact small data files; `where` must filter on partition columns. | `rewritten_data_files_count`, `added_data_files_count`, `removed_delete_files_count` |
+| `optimizeManifests(client, table)` | Rewrite the manifests into fewer files. | `rewritten_manifests_count`, `added_manifests_count`, ... |
+| `expireSnapshots(client, table, "7d")` | Remove snapshots older than the threshold. | none |
+| `removeOrphanFiles(client, table, "7d")` | Delete files no snapshot references. | `deleted_files_count`, `deleted_bytes`, ... |
+| `dropExtendedStats(client, table)` | Drop the table's extended statistics. | `removed_statistics_count` |
+| `rollbackToSnapshot(client, table, id)` | Make an earlier snapshot current. | none |
+| `addFiles(client, table, location, format)` | Register existing data files (unpartitioned tables only). | |
+| `addFilesFromTable(client, table, schema, source)` | Register a Hive table's files. | |
+
+A typical sequence after a large load:
+
+```cpp
+namespace ice = trino::iceberg;
+
+ice::optimize(client, table);              // compact the files each INSERT wrote
+ice::optimizeManifests(client, table);
+ice::expireSnapshots(client, table);       // server default retention, 7 days
+ice::removeOrphanFiles(client, table);
+```
+
+**Retention.** `expireSnapshots()` and `removeOrphanFiles()` reject a
+threshold below the catalog's minimum (7 days by default) with
+`INVALID_PROCEDURE_ARGUMENT`. To use a shorter one, lower the minimum on
+the client's session first; it stays in effect for later statements on
+that client until reset:
+
+```cpp
+ice::setMinRetention(client, "1h");        // the client's catalog, or pass one
+ice::expireSnapshots(client, table, "1h");
+ice::removeOrphanFiles(client, table, "1h");
+ice::resetMinRetention(client);
+```
+
+`setMinRetention()` sets `<catalog>.expire_snapshots_min_retention` and
+`<catalog>.remove_orphan_files_min_retention` with `setSessionProperty()`.
+Expiring snapshots limits how far back `rollbackToSnapshot()` and time
+travel can go.
+
 #### Exceptions
 
 | Exception | Raised when |
@@ -466,6 +626,7 @@ client.execute("DEALLOCATE PREPARE by_cust");
 | `trino::QueryException` | Trino reported the query failed (syntax error, missing table, permission denied, ...). |
 | `trino::ProtocolException` | A response couldn't be understood (invalid JSON, bad field, row/column mismatch), or a statement changed client state that isn't supported yet. |
 | `trino::ValueError` | A `Value` couldn't be converted to the requested type. |
+| `trino::InsertException` | `insert()` stopped part-way; reports what was committed (derives from `TrinoException`). |
 
 #### Raw JSON
 

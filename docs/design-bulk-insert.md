@@ -10,7 +10,7 @@ table procedures clean up.
 
 | | |
 |---|---|
-| Status | Accepted (decisions in §10 and §11) |
+| Status | Implemented and verified (all rollout steps in §8 done; decisions in §10 and §11) |
 | Target version | Next minor version; developed on branch `tca051`, version bumped later |
 | Requires | Items 2 and 3 |
 | Verified against | Trino 484, Iceberg connector (probe results in §3) |
@@ -705,6 +705,8 @@ behind.
 5. README (usage, failure and resume, tuning: batch size, maintenance
    after loading, retention session properties, file-based loading for
    very large loads), roadmap. The version is bumped later.
+
+All five steps are done on `tca051`; results are at the end of §7.
 
 ## 9. Alternatives Not Taken
 
