@@ -523,6 +523,83 @@ preparedStatementHeader ( const std::map<std::string, std::string> & prepared )
 }
 
 
+// ── Client headers ────────────────────────────────────────────────────────────
+
+namespace {
+
+void
+checkHeaderValue ( const char * field, const std::string & value )
+{
+    if ( value.find_first_of(std::string("\r\n\0", 3)) != std::string::npos )
+        throw std::invalid_argument(std::string("ClientOptions: ") + field +
+                                    " contains a CR, LF or NUL character");
+}
+
+} // namespace
+
+
+/** @throws std::invalid_argument if a header value in `options` contains
+  *         CR, LF or NUL (which would break the header), or a client tag
+  *         is empty or contains ',' (the tag separator).
+ **/
+void
+validateHeaderOptions ( const ClientOptions & options )
+{
+    checkHeaderValue("source",     options.source);
+    checkHeaderValue("clientInfo", options.clientInfo);
+    checkHeaderValue("traceToken", options.traceToken);
+    checkHeaderValue("timeZone",   options.timeZone);
+    checkHeaderValue("language",   options.language);
+
+    for ( const auto & tag : options.clientTags )
+    {
+        if ( tag.empty() )
+            throw std::invalid_argument("ClientOptions: clientTags has an empty tag");
+        if ( tag.find(',') != std::string::npos )
+            throw std::invalid_argument("ClientOptions: client tag '" + tag + "' contains ','");
+        checkHeaderValue("clientTags", tag);
+    }
+}
+
+
+/** The identification and session headers for `options`, as "Name: value"
+  * lines: X-Trino-Source, -Client-Tags, -Client-Info, -Trace-Token,
+  * -Time-Zone, -Language and -Client-Capabilities. An empty option sends
+  * no header. The options must have passed validateHeaderOptions().
+ **/
+std::vector<std::string>
+requestHeaders ( const ClientOptions & options )
+{
+    std::vector<std::string> out;
+
+    auto add = [&out] ( const char * name, const std::string & value )
+    {
+        if ( ! value.empty() )
+            out.push_back(std::string(name) + ": " + value);
+    };
+
+    std::string tags;
+    for ( const auto & tag : options.clientTags )
+    {
+        if ( ! tags.empty() )
+            tags += ',';
+        tags += tag;
+    }
+
+    add("X-Trino-Source",      options.source);
+    add("X-Trino-Client-Tags", tags);
+    add("X-Trino-Client-Info", options.clientInfo);
+    add("X-Trino-Trace-Token", options.traceToken);
+    add("X-Trino-Time-Zone",   options.timeZone);
+    add("X-Trino-Language",    options.language);
+
+    if ( options.parametricDatetime )
+        out.push_back("X-Trino-Client-Capabilities: PARAMETRIC_DATETIME");
+
+    return out;
+}
+
+
 /** Remove trailing whitespace, then at most one trailing ';', then any
   * whitespace before it. Trino rejects a statement ending in ';'.
  **/

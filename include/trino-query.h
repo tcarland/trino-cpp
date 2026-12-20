@@ -375,11 +375,30 @@ struct RetryPolicy {
 };
 
 
-/** Transport settings for a Client. **/
+/** Transport settings, and how the client identifies itself to Trino.
+  *
+  * The identification and session fields are sent with every statement;
+  * an empty one sends no header. A value may not contain CR, LF or NUL,
+  * and a client tag may not be empty or contain ','. The server checks the
+  * rest: an unknown timeZone fails the next statement with NOT_SUPPORTED.
+ **/
 struct ClientOptions {
     std::chrono::milliseconds  connectTimeout { 10000 };  // 0: libcurl's default (300 s)
     std::chrono::milliseconds  requestTimeout { 60000 };  // one HTTP request; 0: none, else >= 2 s
     RetryPolicy                retry;
+
+    std::string                source = "trino-cpp";     // X-Trino-Source
+    std::vector<std::string>   clientTags;               // X-Trino-Client-Tags, joined with ','
+    std::string                clientInfo;               // X-Trino-Client-Info
+    std::string                traceToken;               // X-Trino-Trace-Token
+    std::string                timeZone;                 // X-Trino-Time-Zone, e.g. "Asia/Tokyo"
+    std::string                language;                 // X-Trino-Language, e.g. "en-US"
+
+    /** Ask for time and timestamp text at the column's full precision
+      * (e.g. timestamp(6) "2026-01-02 03:04:05.123456") instead of
+      * rounded to milliseconds. timestamp(0) then has no fraction.
+     **/
+    bool                       parametricDatetime = false;
 };
 
 
@@ -412,8 +431,8 @@ public:
     Client& operator= ( const Client& ) = delete;
     Client& operator= ( Client&& ) noexcept;
 
-    /** Transport settings; setOptions() validates them and applies them
-      * from the next request on.
+    /** Transport and identification settings; setOptions() validates them
+      * and applies them from the next request on.
      **/
     const ClientOptions &  options() const { return options_; }
     void                   setOptions ( ClientOptions options );

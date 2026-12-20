@@ -1880,6 +1880,79 @@ testClientOptions()
 }
 
 
+static void
+testRequestHeaders()
+{
+    using trino::detail::requestHeaders;
+    using trino::detail::validateOptions;
+
+    using Headers = std::vector<std::string>;
+
+    // Defaults: only the source.
+    const ClientOptions d;
+    CHECK(d.source == "trino-cpp");
+    CHECK(d.clientTags.empty());
+    CHECK(! d.parametricDatetime);
+    CHECK(requestHeaders(d) == Headers({ "X-Trino-Source: trino-cpp" }));
+
+    // Everything set.
+    ClientOptions o;
+    o.source             = "etl";
+    o.clientTags         = { "nightly", "a b" };
+    o.clientInfo         = "{\"job\": 7}";
+    o.traceToken         = "tok-123";
+    o.timeZone           = "Asia/Tokyo";
+    o.language           = "de-DE";
+    o.parametricDatetime = true;
+    validateOptions(o);
+    CHECK(requestHeaders(o) == Headers({
+        "X-Trino-Source: etl",
+        "X-Trino-Client-Tags: nightly,a b",
+        "X-Trino-Client-Info: {\"job\": 7}",
+        "X-Trino-Trace-Token: tok-123",
+        "X-Trino-Time-Zone: Asia/Tokyo",
+        "X-Trino-Language: de-DE",
+        "X-Trino-Client-Capabilities: PARAMETRIC_DATETIME" }));
+
+    // An empty source sends nothing at all.
+    ClientOptions none;
+    none.source = "";
+    CHECK(requestHeaders(none).empty());
+
+    // Values that would break the header, and bad tags, are rejected.
+    auto with = [] ( auto change ) { ClientOptions x; change(x); return x; };
+
+    CHECK_THROWS(std::invalid_argument,
+                 validateOptions(with([] ( ClientOptions & x ) { x.source = "a\r\nX-Evil: 1"; })));
+    CHECK_THROWS(std::invalid_argument,
+                 validateOptions(with([] ( ClientOptions & x ) { x.clientInfo = "line\n"; })));
+    CHECK_THROWS(std::invalid_argument,
+                 validateOptions(with([] ( ClientOptions & x ) { x.traceToken = std::string("a\0b", 3); })));
+    CHECK_THROWS(std::invalid_argument,
+                 validateOptions(with([] ( ClientOptions & x ) { x.timeZone = "UTC\r"; })));
+    CHECK_THROWS(std::invalid_argument,
+                 validateOptions(with([] ( ClientOptions & x ) { x.language = "en\nUS"; })));
+    CHECK_THROWS(std::invalid_argument,
+                 validateOptions(with([] ( ClientOptions & x ) { x.clientTags = { "a", "" }; })));
+    CHECK_THROWS(std::invalid_argument,
+                 validateOptions(with([] ( ClientOptions & x ) { x.clientTags = { "a,b" }; })));
+    CHECK_THROWS(std::invalid_argument,
+                 validateOptions(with([] ( ClientOptions & x ) { x.clientTags = { "a\nb" }; })));
+
+    // Through Client: rejected at construction and by setOptions(), which
+    // keeps the current options.
+    CHECK_THROWS(std::invalid_argument,
+                 Client("http://127.0.0.1:1", "c", "s", "u", "",
+                        with([] ( ClientOptions & x ) { x.clientTags = { "" }; })));
+
+    Client c("http://127.0.0.1:1", "c", "s", "u", "", o);
+    CHECK(c.options().timeZone == "Asia/Tokyo");
+    CHECK_THROWS(std::invalid_argument,
+                 c.setOptions(with([] ( ClientOptions & x ) { x.source = "\n"; })));
+    CHECK(c.options().source == "etl");
+}
+
+
 /** what() of the TrinoException thrown by `fn`, or "" if none. **/
 template <typename Fn>
 static std::string
@@ -2008,6 +2081,7 @@ main()
     testRetryable();
     testBackoffDelay();
     testClientOptions();
+    testRequestHeaders();
     testTransportRetries();
 
     std::cout << (g_checks - g_failures) << "/" << g_checks << " checks passed\n";

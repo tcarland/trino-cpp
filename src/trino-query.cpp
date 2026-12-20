@@ -217,7 +217,7 @@ const std::string Client::Version = "0.5.1";
   * @param schema   Trino schema name  (X-Trino-Schema  header).
   * @param user     Trino user identity (X-Trino-User   header). Defaults to "trino".
   * @param password Password for basic authentication (optional).
-  * @param options  Timeouts and retry policy.
+  * @param options  Timeouts, retry policy and client identification.
   * @throws std::invalid_argument  for invalid options (see setOptions()).
  **/
 Client::Client ( std::string uri,    std::string catalog,
@@ -244,12 +244,14 @@ Client & Client::operator= ( Client && ) noexcept = default;
 
 
 /**
-  * Replace the transport settings, from the next request on.
+  * Replace the transport and identification settings, from the next
+  * request on.
   *
   * @throws std::invalid_argument  for a negative duration, a requestTimeout
-  *         between 0 and 2 s (Trino holds each poll for about 1 s), or a
+  *         between 0 and 2 s (Trino holds each poll for about 1 s), a
   *         RetryPolicy whose initialDelay isn't positive or is longer than
-  *         maxDelay. The current options are kept.
+  *         maxDelay, a header value containing CR, LF or NUL, or a client
+  *         tag that is empty or contains ','. The current options are kept.
  **/
 void
 Client::setOptions ( ClientOptions options )
@@ -300,6 +302,10 @@ Client::submitQuery ( const std::string & sql )
     // One comma-joined header; names and SQL are URL-encoded the same way.
     if ( ! prepared_.empty() )
         request.headers.push_back("X-Trino-Prepared-Statement: " + detail::preparedStatementHeader(prepared_));
+
+    // Source, tags, time zone, ...: validated by setOptions().
+    for ( auto & header : detail::requestHeaders(options_) )
+        request.headers.push_back(std::move(header));
 
     return detail::send(transport(), request, options_, true);
 }

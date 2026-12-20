@@ -51,6 +51,9 @@ void         applyHeader ( SessionUpdate & update, const std::string & line );
 
 std::string  preparedStatementHeader ( const std::map<std::string, std::string> & prepared );
 
+void                      validateHeaderOptions ( const ClientOptions & options );
+std::vector<std::string>  requestHeaders        ( const ClientOptions & options );
+
 
 std::string  urlEncode ( const std::string & s );
 std::string  urlDecode ( const std::string & s );

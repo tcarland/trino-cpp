@@ -273,6 +273,15 @@ NUL (which would break the header), or a tag that is empty or contains `,`,
 throws `std::invalid_argument`. The server checks the rest (an unknown
 time zone fails the next statement, §3.3).
 
+As built: `detail::validateHeaderOptions()` (called from
+`validateOptions()`) and `detail::requestHeaders()` live in
+`trino-protocol.cpp`. The headers go on the statement `POST` only, since
+Trino reads them when the query is created; an empty option sends no
+header, so `source = ""` turns off `X-Trino-Source`. Verified on Trino 484:
+every value appears in `/v1/query/<id>`, `user-agent` is
+`trino-cpp/<Version>`, and the defaults give source `trino-cpp` with
+millisecond timestamps.
+
 ### 4.6 Transactions
 
 The client always sends `X-Trino-Transaction-Id`, as `NONE` or the current

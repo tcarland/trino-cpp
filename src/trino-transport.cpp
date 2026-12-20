@@ -162,8 +162,9 @@ backoffDelay ( const RetryPolicy & policy, int retry )
 
 
 /** @throws std::invalid_argument for a negative duration, a requestTimeout
-  *         between 0 and 2 s (Trino holds a poll for about 1 s), or a retry
-  *         policy whose initialDelay isn't positive or exceeds maxDelay.
+  *         between 0 and 2 s (Trino holds a poll for about 1 s), a retry
+  *         policy whose initialDelay isn't positive or exceeds maxDelay, or
+  *         a bad header value (see validateHeaderOptions()).
  **/
 void
 validateOptions ( const ClientOptions & options )
@@ -188,6 +189,8 @@ validateOptions ( const ClientOptions & options )
 
     if ( options.retry.maxRetryTime < milliseconds(0) )
         throw std::invalid_argument("RetryPolicy: maxRetryTime is negative");
+
+    validateHeaderOptions(options);
 }
 
 
