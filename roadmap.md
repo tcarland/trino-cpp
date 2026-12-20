@@ -12,7 +12,7 @@ implementation.
 
 | API | Behavior |
 |---|---|
-| `Client::Version` | Static library version string (`"0.5.0"`, hand-synced with `CMakeLists.txt`). |
+| `Client::Version` | Static library version string, hand-synced with `CMakeLists.txt` and sent in the `User-Agent`. |
 | `query(sql)` | Runs a statement and returns a parsed `QueryResult` (columns, rows of `Value`, update type/count). |
 | `query(sql, handler)` | Same, but streams rows to a `RowHandler` instead of holding them in memory. |
 | `execute(sql)` | Runs a DML/DDL statement to completion and returns an `ExecuteResult` (queryId, update type, optional count). |
@@ -24,20 +24,29 @@ implementation.
 | `setSessionProperty()`, `resetSessionProperty()` | Change session properties without running SQL. |
 | `insert(table, columns, rows or RowSource, options)` | Multi-row `INSERT ... VALUES` in batches bounded by `maxRows` / `maxChars`; `InsertException` reports what was committed. |
 | `executeTableProcedure()`, `trino::iceberg::*` | `ALTER TABLE ... EXECUTE` with metrics; wrappers for the eight Iceberg procedures and `setMinRetention()`. |
+| `ClientOptions`, `options()`, `setOptions()` | Timeouts, retry policy, and identification headers (source, tags, client info, trace token, time zone, language, `parametricDatetime`). |
+| `cancel()`, `CancelledException` | Stop the running operation from any thread or a signal handler; `queryTimeout` does the same on a deadline. |
+| `transactionId()` | The open transaction after `START TRANSACTION`, until `COMMIT` / `ROLLBACK`. |
 
 All methods throw `QueryException` when Trino reports a query error,
-strip a trailing `;`, and apply `USE`, session and prepared-statement
-changes. Other state-changing statements (transactions, `SET ROLE`, ...)
-throw `ProtocolException`.
+strip a trailing `;`, and apply `USE`, session, prepared-statement and
+transaction changes. Other state-changing statements (`SET ROLE`,
+`SET PATH`, ...) throw `ProtocolException`.
 
 Transport details:
-- A new CURL handle is created for every request.
-- HTTP 503 is retried in `fetchNext()` up to 60 times at 100 ms intervals (about 6 s), then the query fails.
-- No connect or request timeouts are set.
-- Basic auth is used when a password is provided.
-- Response headers are captured, and session properties are sent as `X-Trino-Session`.
+- One libcurl handle per `Client`, so connections are reused.
+- Connect timeout 10 s and request timeout 60 s by default; an optional
+  `queryTimeout` for a whole operation.
+- Retries with backoff (100 ms doubling to 2 s, up to 60 s per request):
+  `GET` on 502/503/504 and connection errors, `POST` only on 503 or
+  before anything was sent.
+- Cancelling sends `DELETE <nextUri>` and confirms through
+  `/v1/query/<id>`; a `RowHandler` stopping early also cancels.
+- Basic auth is used when a password is provided; `User-Agent` is
+  `trino-cpp/<version>`.
 
-Not supported yet: transactions, cancellation, and timeouts.
+Not supported yet: `SET ROLE`, `SET PATH`, `SET SESSION AUTHORIZATION`,
+and the `X-Presto-*` headers (not planned).
 
 ---
 
@@ -124,8 +133,7 @@ and 5 will implement.
 
 **Goal:** safe, reusable parameterized queries.
 
-**Status: implemented and verified** in 0.5.0 (branch `tca050`, not yet
-tagged). **Design doc:**
+**Status: implemented and verified** in 0.5.0 (tagged `v0.5.0`). **Design doc:**
 [`design-prepared-statements.md`](docs/design-prepared-statements.md).
 Probing Trino 484 changed the plan: `query(sql, params)` binds `?`
 parameters with a single `EXECUTE IMMEDIATE ... USING` request (Trino 418
@@ -150,8 +158,7 @@ also needed for bulk insert.
 
 ### 4. Bulk insert and table maintenance
 
-**Status: implemented and verified** on branch `tca051` (version bump
-pending). The integration checklist
+**Status: implemented and verified** in 0.5.1 (tagged `v0.5.1`). The integration checklist
 ([design §7](docs/design-bulk-insert.md#7-testing)) passed against Trino
 484 (270/270 checks, also under ASan/UBSan). The success path of
 `addFiles` / `addFilesFromTable` is untested: the test server has no
@@ -185,16 +192,22 @@ approach for millions of rows: write files to object storage, then run
 
 ### 5. Session control, timeouts, and cancellation
 
-**Status: design accepted** on branch `tca060`, targeting 0.6.0.
+**Status: implemented and verified** on branch `tca060`, for 0.6.0
+(version bump pending). The integration checklist
+([design §7](docs/design-session-control.md#7-testing)) passed against
+Trino 484 (326/326 checks under ASan/UBSan; unit tests also under TSan).
 **Design doc:** [`design-session-control.md`](docs/design-session-control.md).
 Probing Trino 484 showed that a cancel is `DELETE <nextUri>` and that
-reusing one connection is about 5× faster for short queries over HTTPS.
+reusing one connection is about 4–5× faster for short queries over HTTPS.
 Transactions work once the client sends `X-Trino-Transaction-Id`, but the
-Iceberg catalog rejects writes inside them.
+Iceberg catalog rejects writes inside them. The integration run also
+found that Trino can commit an Iceberg `INSERT` and still report it
+`USER_CANCELED`, so a cancelled write is never reported as confirmed
+([design §3.1](docs/design-session-control.md#31-cancellation)).
 
 - **Cancellation:** `cancel()` sends an HTTP DELETE to the current
-  `nextUri`. Add a destructor or RAII guard so abandoned queries stop
-  running on the cluster.
+  `nextUri`. A scope guard cancels the statement on every early exit
+  (exception, timeout, `RowHandler` returning `false`).
 - **Timeouts and retry policy:** configurable connect/request timeouts and
   503 retry settings, replacing the hard-coded 60 × 100 ms.
 - **Session settings:** client tags and source (`X-Trino-Client-Tags`,
@@ -202,12 +215,15 @@ Iceberg catalog rejects writes inside them.
   `X-Trino-Session`) and `USE` catalog/schema switching moved to item 2.
 - **Connection reuse:** keep one CURL handle per `Client` instead of
   creating one per request.
-- **Transactions (optional, lower priority):** via
-  `X-Trino-Transaction-Id`. Support depends on the connector.
+- **Transactions:** via `X-Trino-Transaction-Id`, tracked in
+  `transactionId()`. Support depends on the connector.
 - **Datetime precision:** send `X-Trino-Client-Capabilities:
   PARAMETRIC_DATETIME` so `time` / `timestamp` results keep their full
   precision instead of being rounded to milliseconds (found in item 3's
-  integration run). This changes result text for existing callers.
+  integration run). Opt-in (`ClientOptions::parametricDatetime`), so
+  existing result text is unchanged.
+- **CLI:** `trinoquery -t <seconds>` and Ctrl-C cancel the query on the
+  server.
 
 ---
 

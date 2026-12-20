@@ -73,18 +73,20 @@ it must also link `-ltcajson` and `-lcurl`.
 ## Usage
 
 ```sh
-Usage: ./build/bin/trinoquery [-u:U:P:j] <catalog> <schema> <table> [limit]
-       ./build/bin/trinoquery [-u:U:P:j] -q <query> <catalog> <schema>
-  -h | --help           :  Show usage info and exit.
-  -u | --uri    <uri>   :  Trino coordinator base URI  (e.g. http://localhost:8080)
-  -U | --user   <name>  :  Username for basic authentication. Default: trino
-  -P | --pwfile <file>  :  Path to file containing the password. Default: .trino_password
-  -q | --query  <stmt>  :  Execute custom SQL query instead of SELECT * FROM <table>
-  -j | --json           :  Print the raw Trino response pages instead of a table
-   catalog              :  Trino catalog name
-   schema               :  Trino schema / database name
-   table                :  Table to query (SELECT * FROM <table>)
-   limit                :  Optional maximum number of rows to return
+Usage: ./build/bin/trinoquery [-u:U:P:t:j] <catalog> <schema> <table> [limit]
+       ./build/bin/trinoquery [-u:U:P:t:j] -q <query> <catalog> <schema>
+  -h | --help              :  Show usage info and exit.
+  -u | --uri     <uri>     :  Trino coordinator base URI  (e.g. http://localhost:8080)
+  -U | --user    <name>    :  Username for basic authentication. Default: trino
+  -P | --pwfile  <file>    :  Path to file containing the password. Default: .trino_password
+  -q | --query   <stmt>    :  Execute custom SQL query instead of SELECT * FROM <table>
+  -t | --timeout <seconds> :  Cancel the query if it runs longer than this. Default: none
+  -j | --json              :  Print the raw Trino response pages instead of a table
+   catalog                 :  Trino catalog name
+   schema                  :  Trino schema / database name
+   table                   :  Table to query (SELECT * FROM <table>)
+   limit                   :  Optional maximum number of rows to return
+  Ctrl-C cancels the running query on the server (exit status 130).
 ```
 
 ### Examples
@@ -139,6 +141,17 @@ Trino reports a query error, the CLI prints it and exits with status 1:
 Query failed: TABLE_NOT_FOUND: line 1:15: Table 'tpch.tiny.nope' does not exist (query 20261218_000000_00001_abcde, line 1:15)
 ```
 
+`-t` limits the whole query, including queueing and fetching results; it
+accepts fractions (`-t 2.5`). When it passes, or on Ctrl-C, the CLI
+cancels the query on the server and prints why:
+```
+Query timed out (query 20261220_063918_01752_7ftns)          # exit status 1
+Query cancelled (query 20261220_063915_01746_7ftns)          # Ctrl-C, exit status 130
+```
+For a statement that changes data, the message ends with `; it may have
+completed on the server`: Trino can commit a write and still report it
+cancelled. Queries from the CLI show source `trinoquery` in the Trino UI.
+
 ---
 
 ## How it works
@@ -155,14 +168,24 @@ sequenceDiagram
 
     loop while nextUri present
         App->>Trino: GET nextUri
-        alt server busy
-            Trino-->>App: 503 Service Unavailable
-            Note over App: back off (100 ms doubling to 2 s), retry same URI
+        alt server busy or connection error
+            Trino-->>App: 502 / 503 / 504, or no response
+            Note over App: back off (100 ms doubling to 2 s, up to 60 s), retry same URI
         else data available
             Trino-->>App: 200 OK  {columns?, data?, nextUri?}
         end
     end
+
+    opt cancel(), queryTimeout, or RowHandler returns false
+        App->>Trino: DELETE nextUri
+        App->>Trino: GET /v1/query/{id} (until the state is final)
+    end
 ```
+
+One `Client` keeps a libcurl handle, so requests reuse its connection
+(20 `SELECT 1` took about 0.5 s on one client against 1.9 s with a new
+client each). Submitting a statement (`POST`) is retried only after a 503
+or a failure before anything was sent, so a statement never runs twice.
 
 ### Request headers
 
@@ -173,6 +196,11 @@ sequenceDiagram
 | `X-Trino-Schema` | Current schema (constructor value, updated by `USE`) |
 | `X-Trino-Session` | One per session property, `name=value` with the value URL-encoded |
 | `X-Trino-Prepared-Statement` | Named prepared statements, `name=sql` URL-encoded and comma-joined (only sent when there are any) |
+| `X-Trino-Transaction-Id` | The open transaction, or `NONE` in auto-commit mode |
+| `X-Trino-Source` | `ClientOptions::source`, default `trino-cpp` |
+| `X-Trino-Client-Tags`, `X-Trino-Client-Info`, `X-Trino-Trace-Token`, `X-Trino-Time-Zone`, `X-Trino-Language` | From `ClientOptions`, only when set |
+| `X-Trino-Client-Capabilities: PARAMETRIC_DATETIME` | When `ClientOptions::parametricDatetime` is set |
+| `User-Agent` | `trino-cpp/<version>` |
 | `Content-Type: text/plain` | Marks the POST body as a raw SQL string |
 | `Accept: application/json` | Requests JSON responses |
 
@@ -188,6 +216,7 @@ finishes successfully:
 | `X-Trino-Set-Catalog`, `X-Trino-Set-Schema` | `USE` | Updates `catalog()` / `schema()` |
 | `X-Trino-Set-Session`, `X-Trino-Clear-Session` | `SET SESSION`, `RESET SESSION` | Updates `sessionProperties()` |
 | `X-Trino-Added-Prepare`, `X-Trino-Deallocated-Prepare` | `PREPARE`, `DEALLOCATE PREPARE` | Updates `preparedStatements()`, sent back as `X-Trino-Prepared-Statement` |
+| `X-Trino-Started-Transaction-Id`, `X-Trino-Clear-Transaction-Id` | `START TRANSACTION`, `COMMIT`, `ROLLBACK` | Updates `transactionId()` |
 | `X-Trino-Set-Role`, `X-Trino-Set-Path`, ... | `SET ROLE`, `SET PATH`, ... | Not supported yet: throws `ProtocolException` |
 
 ### Response fields used
@@ -234,7 +263,9 @@ trino-cpp/
 ### Public API
 
 Call `curl_global_init()` once at program start (and
-`curl_global_cleanup()` at exit) before using `trino::Client`.
+`curl_global_cleanup()` at exit) before using `trino::Client`. A `Client`
+runs one operation at a time and isn't thread-safe: use one per thread.
+The exception is `cancel()`, which any thread may call.
 
 ```cpp
 #include <trino-query.h>
@@ -300,8 +331,8 @@ trino::QueryResult meta = client.query("SELECT * FROM lineitem",
 // meta has queryId and columns; meta.rows is empty.
 ```
 
-Stopping early does not cancel the query on the server; Trino abandons it
-once the client stops polling.
+Stopping early cancels the query on the server, so it stops using
+resources there.
 
 #### DML and DDL
 
@@ -422,13 +453,32 @@ Statements that need client state this library doesn't carry yet
 complete, rather than appearing to succeed while having no effect. Any
 `USE` or session change returned by the same statement is still applied.
 
-Transactions aren't supported yet either. Because the client doesn't
-announce transaction support, Trino itself rejects `START TRANSACTION`
-with a `trino::QueryException` (`INCOMPATIBLE_CLIENT`) and never opens
-one. Each statement runs in its own auto-commit transaction.
-
 A single trailing `;` (plus surrounding whitespace) is stripped from every
 statement before it is sent, since Trino rejects it.
+
+#### Transactions
+
+`START TRANSACTION`, `COMMIT` and `ROLLBACK` work through `execute()`.
+The client keeps the transaction id and sends it with every statement
+until the transaction ends:
+
+```cpp
+client.execute("START TRANSACTION");
+client.transactionId();       // e.g. "b51f8168-ce9a-4f61-8124-84a61644b9b9"
+auto a = client.query("SELECT count(*) FROM orders");
+auto b = client.query("SELECT count(*) FROM lineitem");
+client.execute("COMMIT");     // transactionId() is empty again
+```
+
+- Any failure inside a transaction aborts it on the server; it stays open
+  until `ROLLBACK` (a `COMMIT` then fails with
+  `TRANSACTION_ALREADY_ABORTED` and also ends it).
+- Connectors decide what may run inside one. Iceberg and Hive allow
+  reads but reject writes with `AUTOCOMMIT_WRITE_CONFLICT`, so on them a
+  transaction gives a consistent multi-statement read, not an atomic
+  write.
+- `insert()` and the maintenance procedures each commit on their own;
+  don't call them inside a transaction.
 
 #### Prepared statements
 
@@ -536,8 +586,9 @@ throws `trino::InsertException`:
 | `rowsInserted()` | Rows committed; resume from this input index. |
 | `failedRow()`, `failedCount()` | The rows of the statement that failed. `failedCount()` is 0 for a problem found before sending. |
 | `row()` | The input row at fault when known (a bad literal such as `Param::date("2026-13-45")`, a `RowSource` row of the wrong width, a row larger than `maxChars`); otherwise -1. |
-| `outcomeUnknown()` | The connection failed while a statement ran, so it may have committed. Check the table before resuming. |
+| `outcomeUnknown()` | The connection failed, or the insert was cancelled, while a statement ran, so it may have committed. Check the table before resuming. |
 | `queryError()` | The server's `QueryException`, if any. Its line and column refer to the generated `INSERT`. |
+| `cancelled()` | The `CancelledException`, when `cancel()` or `queryTimeout` stopped the insert. `failedCount()` is 0 if it stopped between statements. |
 | `result()` | The committed statements' `InsertResult`. |
 
 ```cpp
@@ -620,6 +671,75 @@ ice::resetMinRetention(client);
 Expiring snapshots limits how far back `rollbackToSnapshot()` and time
 travel can go.
 
+#### Client options
+
+The last constructor argument, `trino::ClientOptions`, sets the transport
+limits and how the client identifies itself. `setOptions()` changes them
+later, from the next request on. Invalid values throw
+`std::invalid_argument`.
+
+```cpp
+trino::ClientOptions opts;
+opts.connectTimeout = std::chrono::seconds(5);
+opts.queryTimeout   = std::chrono::minutes(10);
+opts.source         = "nightly-load";               // shown in the Trino UI
+opts.clientTags     = { "etl", "team-a" };          // for resource-group selectors
+opts.timeZone       = "Asia/Tokyo";
+
+trino::Client client(uri, "iceberg", "web", user, password, opts);
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `connectTimeout` | 10 s | Connecting to the coordinator; 0 is libcurl's default (300 s). |
+| `requestTimeout` | 60 s | One HTTP request; 0 for none, otherwise at least 2 s. |
+| `queryTimeout` | none | One whole operation (`query()`, `execute()`, `insert()`, ...), including queueing, paging and retries. |
+| `retry` | 100 ms to 2 s, 60 s | `RetryPolicy`: the first and largest delay between retries, and the time spent retrying one request (0 disables retries). |
+| `source` | `trino-cpp` | `X-Trino-Source`; resource-group selectors may match on it. |
+| `clientTags`, `clientInfo`, `traceToken` | none | Sent as headers; visible in the query info. A tag may not be empty or contain `,`. |
+| `timeZone`, `language` | none | The session time zone (`current_timezone()`) and language. An unknown zone fails the next statement with `NOT_SUPPORTED`. |
+| `parametricDatetime` | off | Return `time` and `timestamp` text at the column's precision (`2026-01-02 03:04:05.123456` for `timestamp(6)`) instead of rounded to milliseconds. Column types then carry their precision. |
+
+No value may contain CR, LF or NUL.
+
+#### Timeouts and cancellation
+
+`cancel()` stops the running operation. It may be called from another
+thread or from a signal handler; with nothing running it does nothing.
+The operation cancels its statement on the server and throws
+`trino::CancelledException`. `ClientOptions::queryTimeout` does the same
+when the time runs out:
+
+```cpp
+std::thread watchdog([&] {
+    std::this_thread::sleep_for(std::chrono::seconds(30));
+    client.cancel();
+});
+
+try {
+    client.query(sql, handler);
+}
+catch ( const trino::CancelledException & ex ) {
+    // ex.reason()    -> Requested (cancel()) or Timeout (queryTimeout)
+    // ex.queryId()   -> the statement stopped; empty if none was created yet
+    // ex.confirmed() -> true: it didn't complete
+}
+```
+
+- Cancelling takes about 0.1–1 s: the client waits for the request in
+  flight, sends `DELETE`, then reads the query's final state.
+- `confirmed()` is false when the statement may have completed: it
+  finished before the cancel arrived, the cancel interrupted its
+  submission, or it was a write. Trino can commit a write (e.g. an
+  Iceberg `INSERT`) and still report it cancelled, so a cancelled write
+  is never confirmed; check the table instead.
+- A cancelled `insert()` throws `InsertException` with `cancelled()` set;
+  stopped between statements, everything before `rowsInserted()` is
+  committed and nothing after it.
+- `queryTimeout` is measured on the client. For a limit the server
+  enforces, set the `query_max_run_time` session property; exceeding it
+  fails with `EXCEEDED_TIME_LIMIT`.
+
 #### Exceptions
 
 | Exception | Raised when |
@@ -629,6 +749,7 @@ travel can go.
 | `trino::ProtocolException` | A response couldn't be understood (invalid JSON, bad field, row/column mismatch), or a statement changed client state that isn't supported yet. |
 | `trino::ValueError` | A `Value` couldn't be converted to the requested type. |
 | `trino::InsertException` | `insert()` stopped part-way; reports what was committed (derives from `TrinoException`). |
+| `trino::CancelledException` | `cancel()` or `queryTimeout` stopped an operation (derives from `TrinoException`). |
 
 #### Raw JSON
 

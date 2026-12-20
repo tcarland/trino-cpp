@@ -9,7 +9,7 @@ among them). It also touches item 4's `insert()`
 
 | | |
 |---|---|
-| Status | Accepted (decisions in §10) |
+| Status | Implemented (decisions in §10; test results in §7.1), for 0.6.0 |
 | Target version | 0.6.0, branch `tca060`; the version is bumped by the maintainer after step 7 |
 | Requires | Items 2 and 4 |
 | Verified against | Trino 484 behind an HTTPS proxy, Iceberg and Hive catalogs (probe results in §3) |
