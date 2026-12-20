@@ -109,6 +109,27 @@ So the cancel is confirmed through query info: poll
 `USER_CANCELED` means the cancel won; `FINISHED` or another failure is the
 statement's real outcome.
 
+**Except for writes** (found in step 6). Trino can commit an Iceberg
+`INSERT` and still end the query `FAILED` / `USER_CANCELED`: the commit
+runs while the query is `FINISHING`, and a cancel that lands then doesn't
+undo it. One 10,000-row `INSERT` (about 1 s), cancelled after various
+delays:
+
+| Cancel after | Committed | State | `outputPositions` | `physicalWrittenDataSize` |
+|---|---|---|---|---|
+| 300 ms | no | `FAILED USER_CANCELED` | 0 | `0B` |
+| 600 ms | yes | `FAILED USER_CANCELED` | 1 | `88885B` |
+| 800 ms | no | `FAILED USER_CANCELED` | 0 | `0B` |
+| 900 ms | no | `FAILED USER_CANCELED` | 0 | `0B` |
+| 1000 ms | yes | `FAILED USER_CANCELED` | 1 | `88885B` |
+| 1100 ms | yes | `FAILED USER_CANCELED` | 1 | `88885B` |
+
+The statistics matched the outcome every time, but they're undocumented,
+and a cancel during the commit itself could still be misreported. Query
+info has a top-level `updateType` (`"INSERT"`, `"CREATE TABLE"`,
+`"ALTER TABLE EXECUTE"`, ...; `null` for a read), so a cancelled
+statement with an `updateType` is treated as possibly completed.
+
 ### 3.2 Timeouts and long polling
 
 | Action | Result |
@@ -243,10 +264,11 @@ so every early exit is covered:
 A best-effort `DELETE` uses a short timeout (the smaller of 5 s and
 `requestTimeout`) and ignores errors. Confirming polls
 `GET /v1/query/<id>?pruned=true` every 100 ms within the same limit, until
-the state is final. If it reports `USER_CANCELED`, the exception is
-`confirmed()`: the statement didn't complete. If it reports anything else
-(it had already finished), fails, or runs out of time, `confirmed()` is
-false: the statement may have completed.
+the state is final. If it reports `USER_CANCELED` for a read, the
+exception is `confirmed()`: the statement didn't complete. If it reports
+anything else (it had already finished), the statement is a write
+(§3.1), the poll fails, or it runs out of time, `confirmed()` is false:
+the statement may have completed.
 
 Measured on the live server, `cancel()` from another thread returns from
 the blocked call in about 0.4–1.0 s, including the confirmation;
@@ -379,7 +401,7 @@ public:
 
     Reason               reason()    const;
     const std::string &  queryId()   const;   // empty if cancelled before a query existed
-    bool                 confirmed() const;   // the server reported the query canceled
+    bool                 confirmed() const;   // the query didn't complete (never true for a started write)
 };
 ```
 
@@ -401,8 +423,9 @@ whether a query was created; it throws with `confirmed() == false`.
 
 A cancel after the `POST` is confirmed with
 `detail::queryInfoCancelled(body)` (in `trino-protocol.cpp`, unit-tested):
-`true` for `FAILED`/`USER_CANCELED`, `false` for `FINISHED` or another
-failure, `nullopt` while the state isn't final.
+`true` for `FAILED`/`USER_CANCELED` with no `updateType`, `false` for
+`FINISHED`, another failure, or a cancelled write, `nullopt` while the
+state isn't final.
 
 The cancel paths are tested against a local mock coordinator in
 `trino-protocol-test`, also under ThreadSanitizer. TSan needs address
@@ -417,8 +440,10 @@ randomization off on this kernel: run it as
 | Cancelled | `InsertException` |
 |---|---|
 | between statements | `rowsInserted()` is the committed rows, `failedCount()` 0, `outcomeUnknown()` false |
-| during a statement, `confirmed()` | that statement didn't commit; `outcomeUnknown()` false |
-| during a statement, not confirmed | `outcomeUnknown()` true |
+| during a statement | `outcomeUnknown()` true: an `INSERT` is a write, so a cancel is never `confirmed()` (§3.1) |
+
+A statement cancelled before its `POST` was sent counts as "between
+statements"; one whose `POST` was interrupted is "during".
 
 The `InsertException` keeps the `CancelledException` reachable (a new
 `cancelled()` accessor returning `std::optional<CancelledException>`,
@@ -525,7 +550,9 @@ carries `query_max_run_time=60s`):
   `USER_CANCELED`.
 - `cancel()` with nothing running, then a normal query succeeds.
 - `insert()` cancelled from another thread between and during
-  statements: `rowsInserted()` matches `count(*)` on the server.
+  statements: `rowsInserted()` matches `count(*)` on the server, or
+  `rowsInserted() + failedCount()` when `outcomeUnknown()`, which a
+  cancel during a statement always sets.
 - Headers: source, tags, client info and trace token in
   `system.runtime.queries` / `/v1/query`; `timeZone` changes
   `current_timezone()`; an invalid zone gives `NOT_SUPPORTED`.
@@ -541,6 +568,28 @@ carries `query_max_run_time=60s`):
 
 **Hygiene:** warning-free with `-Wall -Wextra`; unit and integration tests
 under ASan/UBSan, plus a TSan build of the cancel tests.
+
+### 7.1 Results (step 6, Trino 484)
+
+Unit 834/834 (ASan/UBSan and TSan), integration 326/326 (ASan/UBSan).
+
+- The first run failed the `insert()` invariant: a statement cancelled
+  during its Iceberg commit was confirmed `USER_CANCELED` yet committed
+  (server count +20,000 against `rowsInserted()` 10,000). This led to
+  the write rule in §3.1; afterwards the same case reports
+  `outcomeUnknown()` and the invariant holds.
+- `cancel()` at 1.5 s returned after about 2.1 s; at 150 ms after about
+  1.0–1.1 s (the cancel waits for the `POST` response); from a
+  `RowHandler` after 40–110 ms. `queryTimeout` 2 s threw after about
+  2010–2050 ms. All confirmed, all `FAILED USER_CANCELED` on the server.
+- `system.runtime.queries` has `source` but not tags or the trace token;
+  `/v1/query/<id>?pruned=true` has `clientTags`, `clientInfo` and
+  `traceToken`.
+- An Iceberg `SELECT` works inside a transaction; writes give
+  `AUTOCOMMIT_WRITE_CONFLICT`, and the following `COMMIT` gives
+  `TRANSACTION_ALREADY_ABORTED`.
+- Connection reuse: 20 `SELECT 1` in about 495 ms on one client, against
+  1894 ms with a new client each.
 
 ## 8. Rollout
 

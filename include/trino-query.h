@@ -75,7 +75,10 @@ public:
   *   confirmed()  The statement didn't complete: the server reported it
   *                cancelled, or it was never sent. When false it may have
   *                completed (it finished before the cancel arrived, or the
-  *                cancel interrupted its submission).
+  *                cancel interrupted its submission). Always false for a
+  *                write that had started (INSERT, CTAS, DELETE, a table
+  *                procedure, DDL, ...): Trino can commit it and still
+  *                report it cancelled.
  **/
 class CancelledException : public TrinoException {
 public:
@@ -338,15 +341,17 @@ using RowSource = std::function<bool ( Params & row )>;
   *                               literal, or a problem found before
   *                               sending); otherwise -1.
   *   outcomeUnknown()            The connection failed or a response was
-  *                               unreadable while a statement ran, so it
-  *                               may still have committed. Check the
-  *                               table before resuming.
+  *                               unreadable while a statement ran, or it
+  *                               was cancelled while running, so it may
+  *                               still have committed. Check the table
+  *                               before resuming.
   *   queryError()                The server's error, when there was one.
   *                               Its line() / column() refer to the
   *                               generated INSERT statement.
   *   cancelled()                 Set when Client::cancel() or queryTimeout
   *                               stopped the insert. failedCount() is 0
-  *                               if it stopped between statements.
+  *                               if it stopped between statements;
+  *                               otherwise outcomeUnknown() is true.
  **/
 class InsertException : public TrinoException {
 public:

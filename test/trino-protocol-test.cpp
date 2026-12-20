@@ -1710,6 +1710,24 @@ testQueryInfoCancelled()
         "errorCode": { "code": 1, "name": "SYNTAX_ERROR", "type": "USER_ERROR" } })J");
     CHECK(s && ! *s);
 
+    // A read: updateType null.
+    s = queryInfoCancelled(R"J({ "state": "FAILED", "updateType": null,
+        "errorCode": { "code": 3, "name": "USER_CANCELED", "type": "USER_ERROR" } })J");
+    CHECK(s && *s);
+
+    // A cancelled write may still have committed (Iceberg commits while
+    // FINISHING), so it's never reported as cancelled.
+    s = queryInfoCancelled(R"J({ "state": "FAILED", "updateType": "INSERT",
+        "errorCode": { "code": 3, "name": "USER_CANCELED", "type": "USER_ERROR" } })J");
+    CHECK(s && ! *s);
+    s = queryInfoCancelled(R"J({ "state": "FAILED", "updateType": "ALTER TABLE EXECUTE",
+        "errorCode": { "code": 3, "name": "USER_CANCELED", "type": "USER_ERROR" } })J");
+    CHECK(s && ! *s);
+    s = queryInfoCancelled(R"J({ "state": "RUNNING", "updateType": "INSERT" })J");
+    CHECK(! s);
+    CHECK_THROWS(ProtocolException, queryInfoCancelled(R"J({ "state": "FAILED", "updateType": 1,
+        "errorCode": { "code": 3, "name": "USER_CANCELED", "type": "USER_ERROR" } })J"));
+
     // FAILED without an errorCode: some other failure.
     s = queryInfoCancelled(R"J({ "state": "FAILED" })J");
     CHECK(s && ! *s);

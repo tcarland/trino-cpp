@@ -782,11 +782,17 @@ parsePage ( const std::string & body, bool withRows )
 
 
 /** How a query ended, from a GET /v1/query/<id> body (QueryInfo; only the
-  * top-level "state" and "errorCode" are read, so ?pruned=true is enough).
+  * top-level "state", "errorCode" and "updateType" are read, so
+  * ?pruned=true is enough).
   *
-  * @return  true for FAILED with USER_CANCELED; false for FINISHED or any
-  *          other failure; nullopt while the query hasn't reached a final
-  *          state yet.
+  * A write (any statement with an "updateType": INSERT, CTAS, DELETE,
+  * ALTER TABLE EXECUTE, CALL, DDL, ...) is never reported as cancelled:
+  * Trino can commit it (e.g. an Iceberg INSERT while FINISHING) and still
+  * end the query FAILED with USER_CANCELED.
+  *
+  * @return  true for a read that ended FAILED with USER_CANCELED; false for
+  *          FINISHED, any other failure, or a cancelled write; nullopt
+  *          while the query hasn't reached a final state yet.
   * @throws ProtocolException  for a body that isn't a QueryInfo object.
  **/
 std::optional<bool>
@@ -812,7 +818,10 @@ queryInfoCancelled ( const std::string & body )
     if ( ! isType(code, tcajson::JSON_OBJECT) )
         return false;
 
-    return stringField(*static_cast<const JsonObject*>(code), "name", "errorCode.") == "USER_CANCELED";
+    if ( stringField(*static_cast<const JsonObject*>(code), "name", "errorCode.") != "USER_CANCELED" )
+        return false;
+
+    return stringField(root, "updateType", "").empty();
 }
 
 
