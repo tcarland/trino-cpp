@@ -1,14 +1,19 @@
 /*  Unit tests for Trino response parsing (src/trino-protocol.h), the
- *  public Value / QueryResult / QueryException types, and parameter
- *  literals / identifier quoting (Param, sqlLiteral, quoteIdentifier). No
- *  server needed: every response case feeds recorded bodies through the
- *  same code the Client uses.
+ *  public Value / QueryResult / QueryException types, parameter literals /
+ *  identifier quoting (Param, sqlLiteral, quoteIdentifier), the INSERT
+ *  statement builder (src/trino-insert.h), and table procedure statements
+ *  (src/trino-maintenance.h). No server needed: every
+ *  response case feeds recorded bodies through the same code the Client
+ *  uses.
  */
+#include "trino-insert.h"
+#include "trino-maintenance.h"
 #include "trino-protocol.h"
 #include "trino-query.h"
 
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <optional>
@@ -19,7 +24,12 @@
 #include <vector>
 
 using trino::Column;
+using trino::Client;
+using trino::InsertException;
+using trino::InsertOptions;
+using trino::InsertResult;
 using trino::Param;
+using trino::ProcedureArgs;
 using trino::Params;
 using trino::ProtocolException;
 using trino::QueryException;
@@ -30,17 +40,24 @@ using trino::ValueError;
 using trino::quoteIdentifier;
 using trino::sqlLiteral;
 using trino::detail::Page;
+using trino::detail::InsertBuilder;
 using trino::detail::SessionUpdate;
 using trino::detail::applyHeader;
 using trino::detail::applyPage;
 using trino::detail::collectHeaderLine;
+using trino::detail::insertHeader;
 using trino::detail::isValidSessionName;
+using trino::detail::isProcedureName;
 using trino::detail::mapImmediateLocation;
 using trino::detail::parsePage;
+using trino::detail::procedureMetrics;
 using trino::detail::remapImmediateError;
 using trino::detail::stripTrailingSemicolon;
+using trino::detail::tableProcedureSql;
 using trino::detail::urlDecode;
 using trino::detail::urlEncode;
+using trino::detail::utf16Length;
+using trino::detail::varcharMapParam;
 using trino::detail::wrapExecuteImmediate;
 
 static int  g_checks   = 0;
@@ -1150,6 +1167,567 @@ testRemapImmediateError()
 }
 
 
+// ── INSERT builder (design-bulk-insert.md §5.3) ──────────────────────────
+
+static void
+testUtf16Length()
+{
+    CHECK(utf16Length("") == 0);
+    CHECK(utf16Length("abc") == 3);
+    CHECK(utf16Length("\xC3\xA9") == 1);                     // é, 2 bytes
+    CHECK(utf16Length("\xE2\x98\x83") == 1);                 // ☃, 3 bytes
+    CHECK(utf16Length("\xF0\x9F\x98\x80") == 2);             // 😀, a surrogate pair
+    CHECK(utf16Length("a\xF0\x9F\x98\x80\xC3\xA9\n") == 5);
+    CHECK(utf16Length(std::string("a\0b", 3)) == 3);
+}
+
+
+static void
+testInsertHeader()
+{
+    CHECK(insertHeader({ "t" }, {}) == "INSERT INTO \"t\" VALUES");
+    CHECK(insertHeader({ "s", "t" }, { "id" }) == "INSERT INTO \"s\".\"t\" (\"id\") VALUES");
+    CHECK(insertHeader({ "c", "s", "T" }, { "id", "we\"ird" })
+          == "INSERT INTO \"c\".\"s\".\"T\" (\"id\", \"we\"\"ird\") VALUES");
+    CHECK(insertHeader({ "a.b" }, { "x y" }) == "INSERT INTO \"a.b\" (\"x y\") VALUES");
+
+    CHECK_THROWS(std::invalid_argument, insertHeader({}, { "id" }));
+    CHECK_THROWS(std::invalid_argument, insertHeader({ "c", "" }, {}));
+    CHECK_THROWS(std::invalid_argument, insertHeader({ "t" }, { "id", "" }));
+    CHECK_THROWS(std::invalid_argument, insertHeader({ "t" }, { std::string("a\0b", 3) }));
+}
+
+
+static void
+testInsertBuilderSql()
+{
+    const std::string header = insertHeader({ "t" }, { "id", "name" });
+    InsertBuilder     b(header, 10, 1000);
+
+    CHECK(b.empty());
+    CHECK(b.rows() == 0);
+    CHECK(b.sql() == header);
+    CHECK(b.units() == header.size());
+
+    CHECK(b.add({ 1, "a" }));
+    CHECK(b.add({ 2, "it's" }));
+    CHECK(b.add({ nullptr, Param::date("2026-01-02") }));
+    CHECK(! b.empty());
+    CHECK(b.rows() == 3);
+    CHECK(b.sql() == "INSERT INTO \"t\" (\"id\", \"name\") VALUES\n"
+                     "(1, 'a'),\n"
+                     "(2, 'it''s'),\n"
+                     "(NULL, DATE '2026-01-02')");
+    CHECK(b.units() == b.sql().size());
+
+    CHECK_THROWS(std::invalid_argument, b.add(Params{}));
+    CHECK(b.rows() == 3);
+
+    // clear() starts over with the same header.
+    b.clear();
+    CHECK(b.empty());
+    CHECK(b.sql() == header);
+    CHECK(b.units() == header.size());
+    CHECK(b.rowForLine(2) == std::nullopt);
+    CHECK(b.add({ 3, "c" }));
+    CHECK(b.sql() == header + "\n(3, 'c')");
+    CHECK(b.rowForLine(2) == std::optional<size_t>(0));
+
+    // Constructor limits.
+    CHECK_THROWS(std::invalid_argument, InsertBuilder(header, 0, 1000));
+    CHECK_THROWS(std::invalid_argument, InsertBuilder(header, 1, header.size() - 1));
+
+    InsertBuilder tight(header, 1, header.size());                // header only: no row fits
+    CHECK_THROWS(std::length_error, tight.add({ 1, "a" }));
+    CHECK(tight.empty());
+    CHECK(tight.sql() == header);
+}
+
+
+static void
+testInsertBuilderLimits()
+{
+    const std::string header = insertHeader({ "t" }, {});        // 22 units
+    CHECK(header.size() == 22);
+
+    // maxRows.
+    InsertBuilder r(header, 2, 1000);
+    CHECK(r.add({ 1 }));
+    CHECK(r.add({ 2 }));
+    std::string full = r.sql();
+    CHECK(! r.add({ 3 }));
+    CHECK(r.rows() == 2);
+    CHECK(r.sql() == full);                                       // a refused row leaves no trace
+    r.clear();
+    CHECK(r.add({ 3 }));
+    CHECK(r.sql() == header + "\n(3)");
+
+    // maxChars, exactly: "\n(1)" is 4 units, ",\n(2)" is 5.
+    InsertBuilder exact(header, 100, 22 + 4 + 5);
+    CHECK(exact.add({ 1 }));
+    CHECK(exact.add({ 2 }));
+    CHECK(exact.units() == 31);
+    CHECK(! exact.add({ 3 }));
+
+    InsertBuilder under(header, 100, 22 + 4 + 5 - 1);
+    CHECK(under.add({ 1 }));
+    CHECK(! under.add({ 2 }));
+    CHECK(under.rows() == 1);
+
+    // Emoji count 2: "\n('😀')" is 7 units (9 bytes), ",\n('😀')" is 8.
+    const Params emoji = { "\xF0\x9F\x98\x80" };
+
+    InsertBuilder e1(header, 100, 22 + 7);
+    CHECK(e1.add(emoji));
+    CHECK(e1.units() == 29);
+    CHECK(e1.sql().size() == 31);
+    CHECK(! e1.add(emoji));
+
+    InsertBuilder e2(header, 100, 22 + 7 + 8);
+    CHECK(e2.add(emoji));
+    CHECK(e2.add(emoji));
+    CHECK(e2.units() == 37);
+    CHECK(! e2.add({ 1 }));                                       // ",\n(1)" needs 5 more
+
+    InsertBuilder e3(header, 100, 22 + 7 - 1);                    // one unit short
+    CHECK_THROWS(std::length_error, e3.add(emoji));
+    CHECK(e3.empty());
+
+    // A row too large for any statement throws at once, even with rows
+    // queued; one that only doesn't fit after them is refused.
+    InsertBuilder big(header, 100, 40);
+    CHECK(big.add({ 1 }));
+    CHECK(! big.add({ std::string(12, 'x') }));                   // ",\n('x..x')" = 18; 26 + 18 > 40
+    CHECK_THROWS(std::length_error, big.add({ std::string(20, 'x') }));   // 22 + 25 > 40
+    CHECK(big.rows() == 1);
+    big.clear();
+    CHECK(big.add({ std::string(12, 'x') }));                     // 22 + 17 <= 40
+
+    // A full statement (maxRows) still reports an oversized row.
+    InsertBuilder one(header, 1, 40);
+    CHECK(one.add({ 1 }));
+    CHECK_THROWS(std::length_error, one.add({ std::string(20, 'x') }));
+}
+
+
+static void
+testInsertBuilderLines()
+{
+    using Row = std::optional<size_t>;
+
+    // One header line; rows on lines 2, 3, 4.
+    InsertBuilder b(insertHeader({ "t" }, {}), 100, 1000);
+    CHECK(b.rowForLine(2) == std::nullopt);                       // no rows yet
+    CHECK(b.add({ 1 }));
+    CHECK(b.add({ 2 }));
+    CHECK(b.add({ 3 }));
+    CHECK(b.rowForLine(1) == std::nullopt);                       // header (TYPE_MISMATCH at 1:54)
+    CHECK(b.rowForLine(2) == Row(0));
+    CHECK(b.rowForLine(3) == Row(1));
+    CHECK(b.rowForLine(4) == Row(2));
+    CHECK(b.rowForLine(5) == std::nullopt);
+    CHECK(b.rowForLine(0) == std::nullopt);
+    CHECK(b.rowForLine(-1) == std::nullopt);
+
+    // Newlines inside literals: row 0 spans lines 2-3, row 1 is line 4,
+    // row 2 spans 5-7, row 3 is line 8 (the §3 probe: line 6 after a
+    // string with two newlines).
+    InsertBuilder m(insertHeader({ "t" }, {}), 100, 1000);
+    CHECK(m.add({ "a\nb" }));
+    CHECK(m.add({ "x" }));
+    CHECK(m.add({ "c\n\nd" }));
+    CHECK(m.add({ "y" }));
+    CHECK(m.rowForLine(2) == Row(0));
+    CHECK(m.rowForLine(3) == Row(0));
+    CHECK(m.rowForLine(4) == Row(1));
+    CHECK(m.rowForLine(5) == Row(2));
+    CHECK(m.rowForLine(7) == Row(2));
+    CHECK(m.rowForLine(8) == Row(3));
+    CHECK(m.rowForLine(9) == std::nullopt);
+
+    // A newline inside a quoted column name makes the header two lines.
+    InsertBuilder h(insertHeader({ "t" }, { "a\nb" }), 100, 1000);
+    CHECK(h.add({ 1 }));
+    CHECK(h.add({ 2 }));
+    CHECK(h.rowForLine(2) == std::nullopt);
+    CHECK(h.rowForLine(3) == Row(0));
+    CHECK(h.rowForLine(4) == Row(1));
+}
+
+
+// ── Client::insert (design-bulk-insert.md §5.1-5.5) ───────────────────────
+
+/** Run `f`, which must throw InsertException; returns it, or nullopt (a
+  * failed check) if it threw something else or nothing.
+ **/
+static std::optional<InsertException>
+catchInsert ( const std::function<void ( )> & f )
+{
+    ++g_checks;
+    try {
+        f();
+    }
+    catch ( const InsertException & ex ) {
+        return ex;
+    }
+    catch ( const std::exception & ex ) {
+        std::cerr << "expected InsertException, got: " << ex.what() << "\n";
+    }
+    ++g_failures;
+    std::cerr << "expected InsertException\n";
+    return std::nullopt;
+}
+
+
+static bool
+contains ( const std::string & s, const std::string & part )
+{
+    return s.find(part) != std::string::npos;
+}
+
+
+static void
+testInsertException()
+{
+    QueryException qe("line 4:5: '2026-13-45' is not a valid DATE literal",
+                      "q1", "INVALID_LITERAL", 2, "USER_ERROR", 4, 5);
+    InsertResult   committed{ 20000, 2, { "a", "b" } };
+
+    InsertException e1("INVALID_LITERAL: " + qe.message(), committed, 20000, 10000, 20002, false, qe);
+    CHECK(std::string(e1.what())
+          == "insert failed at rows 20000-29999 (20000 rows committed): INVALID_LITERAL: "
+             "line 4:5: '2026-13-45' is not a valid DATE literal (row 20002)");
+    CHECK(e1.rowsInserted() == 20000);
+    CHECK(e1.result().statements == 2);
+    CHECK(e1.result().queryIds.size() == 2);
+    CHECK(e1.failedRow() == 20000);
+    CHECK(e1.failedCount() == 10000);
+    CHECK(e1.row() == 20002);
+    CHECK(! e1.outcomeUnknown());
+    CHECK(e1.queryError().has_value());
+    CHECK(e1.queryError()->errorName() == "INVALID_LITERAL");
+    CHECK(e1.queryError()->line() == 4);
+
+    const trino::TrinoException & base = e1;
+    CHECK(contains(base.what(), "20000 rows committed"));
+
+    InsertException e2("libcurl error: x", InsertResult{}, 0, 5, -1, true);
+    CHECK(std::string(e2.what())
+          == "insert failed at rows 0-4 (0 rows committed; the failed statement may "
+             "have committed too): libcurl error: x");
+    CHECK(e2.outcomeUnknown());
+    CHECK(! e2.queryError());
+    CHECK(e2.row() == -1);
+
+    // A problem found before sending, and a one-row statement.
+    InsertException e3("row has 1 values; expected 2", InsertResult{}, 7, 0, 7, false);
+    CHECK(std::string(e3.what())
+          == "insert failed at row 7 (0 rows committed): row has 1 values; expected 2");
+    InsertException e4("X: y", InsertResult{}, 3, 1, 3, false);
+    CHECK(std::string(e4.what()) == "insert failed at row 3 (0 rows committed): X: y");
+}
+
+
+static void
+testInsertValidation()
+{
+    // Nothing listens on port 1: every check below must fail before a
+    // request, except the last two, which show the transport failure path.
+    Client c("http://127.0.0.1:1", "iceberg", "default");
+
+    const std::vector<std::string>   cols  = { "id", "name" };
+    const std::vector<Params>        good  = { { 1, "a" }, { 2, "b" } };
+    InsertOptions                    zero;
+    InsertOptions                    tiny;
+    zero.maxRows  = 0;
+    tiny.maxChars = 10;
+
+    // Vector rows: widths are checked up front.
+    CHECK_THROWS(std::invalid_argument, c.insert({ "t" }, cols, { { 1, "a" }, { 2 } }));
+    CHECK_THROWS(std::invalid_argument, c.insert({ "t" }, cols, { { 1, "a" }, { 2, "b", 3 } }));
+    CHECK_THROWS(std::invalid_argument, c.insert({ "t" }, {}, { { 1, "a" }, { 2 } }));
+    CHECK_THROWS(std::invalid_argument, c.insert({ "t" }, {}, { Params{}, Params{} }));
+
+    // Names and options, even with no rows.
+    CHECK_THROWS(std::invalid_argument, c.insert({}, cols, good));
+    CHECK_THROWS(std::invalid_argument, c.insert({ "s", "" }, cols, good));
+    CHECK_THROWS(std::invalid_argument, c.insert({ "t" }, { "id", "" }, good));
+    CHECK_THROWS(std::invalid_argument, c.insert({ "t" }, cols, good, zero));
+    CHECK_THROWS(std::invalid_argument, c.insert({ "t" }, cols, std::vector<Params>{}, zero));
+    CHECK_THROWS(std::invalid_argument, c.insert({ "t" }, cols, good, tiny));
+
+    // No rows: nothing sent.
+    InsertResult none = c.insert({ "t" }, cols, std::vector<Params>{});
+    CHECK(none.rows == 0);
+    CHECK(none.statements == 0);
+    CHECK(none.queryIds.empty());
+
+    int calls = 0;
+    none = c.insert({ "t" }, cols, [&calls] ( Params & ) { ++calls; return false; });
+    CHECK(calls == 1);
+    CHECK(none.rows == 0);
+
+    // RowSource: name/option checks come before the source is called.
+    calls = 0;
+    auto counting = [&calls] ( Params & row ) { ++calls; row = { 1, "a" }; return calls < 3; };
+    CHECK_THROWS(std::invalid_argument, c.insert({ "t" }, cols, counting, zero));
+    CHECK_THROWS(std::invalid_argument, c.insert({ "" }, cols, counting));
+    CHECK(calls == 0);
+    CHECK_THROWS(std::invalid_argument, c.insert({ "t" }, cols, trino::RowSource{}));
+
+    // The source's row is empty on each call.
+    bool alwaysEmpty = true;
+    calls = 0;
+    auto checking = [&] ( Params & row ) {
+        alwaysEmpty = alwaysEmpty && row.empty();
+        row = { 1 };
+        return ++calls < 3;
+    };
+    (void)catchInsert([&] { c.insert({ "t" }, { "id" }, checking); });   // ends in a transport failure
+    CHECK(alwaysEmpty);
+    CHECK(calls == 3);
+
+    // RowSource: a wrong width is found when the row arrives; nothing queued is sent.
+    calls = 0;
+    auto ragged = [&calls] ( Params & row ) {
+        row = calls == 0 ? Params{ 1, "a" } : Params{ 2 };
+        return ++calls <= 2;
+    };
+    if ( auto ex = catchInsert([&] { c.insert({ "t" }, cols, ragged); }) )
+    {
+        CHECK(ex->rowsInserted() == 0);
+        CHECK(ex->failedRow() == 1);
+        CHECK(ex->failedCount() == 0);
+        CHECK(ex->row() == 1);
+        CHECK(! ex->outcomeUnknown());
+        CHECK(! ex->queryError());
+        CHECK(contains(ex->what(), "row has 1 values; expected 2"));
+    }
+
+    // No column list: the first row sets the width; an empty one is an error.
+    if ( auto ex = catchInsert([&] { c.insert({ "t" }, {}, [] ( Params & ) { return true; }); }) )
+    {
+        CHECK(ex->row() == 0);
+        CHECK(contains(ex->what(), "no values"));
+    }
+
+    // A row larger than maxChars: InsertException at that row, even with a
+    // row queued before it (header 28 + "\n(1)" 4 = 32 <= 40).
+    InsertOptions small;
+    small.maxChars = 40;
+    if ( auto ex = catchInsert([&] { c.insert({ "t" }, { "a" }, { { 1 }, { std::string(100, 'x') } }, small); }) )
+    {
+        CHECK(ex->rowsInserted() == 0);
+        CHECK(ex->row() == 1);
+        CHECK(ex->failedCount() == 0);
+        CHECK(! ex->outcomeUnknown());
+        CHECK(contains(ex->what(), "doesn't fit"));
+    }
+
+    // Exceptions from the source pass through unchanged.
+    CHECK_THROWS(std::domain_error,
+                 c.insert({ "t" }, cols, [] ( Params & ) -> bool { throw std::domain_error("src"); }));
+
+    // Transport failure: the statement was sent, so its outcome is unknown.
+    if ( auto ex = catchInsert([&] { c.insert({ "t" }, cols, good); }) )
+    {
+        CHECK(ex->outcomeUnknown());
+        CHECK(ex->rowsInserted() == 0);
+        CHECK(ex->result().statements == 0);
+        CHECK(ex->failedRow() == 0);
+        CHECK(ex->failedCount() == 2);
+        CHECK(ex->row() == -1);
+        CHECK(! ex->queryError());
+        CHECK(contains(ex->what(), "insert failed at rows 0-1"));
+    }
+
+    InsertOptions one;
+    one.maxRows = 1;
+    int batches = 0;
+    one.onBatch = [&batches] ( const InsertResult & ) { ++batches; };
+    if ( auto ex = catchInsert([&] { c.insert({ "t" }, cols, good, one); }) )
+    {
+        CHECK(ex->failedCount() == 1);
+        CHECK(contains(ex->what(), "insert failed at row 0 "));
+    }
+    CHECK(batches == 0);
+}
+
+
+// ── Table maintenance (design-bulk-insert.md §5.7) ────────────────────────
+
+static void
+testTableProcedureSql()
+{
+    CHECK(isProcedureName("optimize"));
+    CHECK(isProcedureName("OPTIMIZE_manifests"));
+    CHECK(isProcedureName("_x1"));
+    CHECK(! isProcedureName(""));
+    CHECK(! isProcedureName("1a"));
+    CHECK(! isProcedureName("a b"));
+    CHECK(! isProcedureName("a;"));
+    CHECK(! isProcedureName("opt-imize"));
+    CHECK(! isProcedureName("\"x\""));
+    CHECK(! isProcedureName("caf\xC3\xA9"));
+
+    CHECK(tableProcedureSql({ "t" }, "optimize", {}, "")
+          == "ALTER TABLE \"t\" EXECUTE optimize");
+    CHECK(tableProcedureSql({ "iceberg", "default", "t" }, "optimize",
+                            { { "file_size_threshold", "128MB" } }, "")
+          == "ALTER TABLE \"iceberg\".\"default\".\"t\" EXECUTE optimize(file_size_threshold => '128MB')");
+    CHECK(tableProcedureSql({ "t" }, "p", { { "b", 1 }, { "a", "it's" }, { "c", nullptr } }, "")
+          == "ALTER TABLE \"t\" EXECUTE p(b => 1, a => 'it''s', c => NULL)");
+    CHECK(tableProcedureSql({ "t" }, "rollback_to_snapshot",
+                            { { "snapshot_id", int64_t(7457193584045820739) } }, "")
+          == "ALTER TABLE \"t\" EXECUTE rollback_to_snapshot(snapshot_id => 7457193584045820739)");
+    CHECK(tableProcedureSql({ "we\"ird" }, "optimize", {}, "")
+          == "ALTER TABLE \"we\"\"ird\" EXECUTE optimize");
+
+    // WHERE: appended as written; blank is none.
+    CHECK(tableProcedureSql({ "t" }, "optimize", {}, "part = 'a'")
+          == "ALTER TABLE \"t\" EXECUTE optimize WHERE part = 'a'");
+    CHECK(tableProcedureSql({ "t" }, "optimize", { { "file_size_threshold", "1MB" } },
+                            "part = " + sqlLiteral("x'y"))
+          == "ALTER TABLE \"t\" EXECUTE optimize(file_size_threshold => '1MB') WHERE part = 'x''y'");
+    CHECK(tableProcedureSql({ "t" }, "optimize", {}, " \n\t")
+          == "ALTER TABLE \"t\" EXECUTE optimize");
+
+    // A map argument.
+    CHECK(tableProcedureSql({ "t" }, "add_files_from_table",
+                            { { "schema_name", "s" }, { "table_name", "h" },
+                              { "partition_filter", varcharMapParam({ { "p", "x" } }) } }, "")
+          == "ALTER TABLE \"t\" EXECUTE add_files_from_table(schema_name => 's', table_name => 'h', "
+             "partition_filter => MAP(ARRAY['p'], ARRAY['x']))");
+
+    // Names that can't be written unquoted, and bad table names.
+    CHECK_THROWS(std::invalid_argument, tableProcedureSql({ "t" }, "", {}, ""));
+    CHECK_THROWS(std::invalid_argument, tableProcedureSql({ "t" }, "a b", {}, ""));
+    CHECK_THROWS(std::invalid_argument, tableProcedureSql({ "t" }, "optimize;", {}, ""));
+    CHECK_THROWS(std::invalid_argument, tableProcedureSql({ "t" }, "1a", {}, ""));
+    CHECK_THROWS(std::invalid_argument, tableProcedureSql({ "t" }, "p", { { "", 1 } }, ""));
+    CHECK_THROWS(std::invalid_argument, tableProcedureSql({ "t" }, "p", { { "a", 1 }, { "x y", 2 } }, ""));
+    CHECK_THROWS(std::invalid_argument, tableProcedureSql({ "t" }, "p", { { "a=>1) --", 1 } }, ""));
+    CHECK_THROWS(std::invalid_argument, tableProcedureSql({}, "optimize", {}, ""));
+    CHECK_THROWS(std::invalid_argument, tableProcedureSql({ "s", "" }, "optimize", {}, ""));
+}
+
+
+static void
+testProcedureMetrics()
+{
+    using K = Value::Kind;
+
+    // The §3 optimize result.
+    QueryResult r;
+    r.columns = { { "metric_name", "varchar" }, { "metric_value", "bigint" } };
+    r.rows    = { { Value(K::String, "rewritten_data_files_count"), Value(K::Number, "5") },
+                  { Value(K::String, "removed_delete_files_count"), Value(K::Number, "0") },
+                  { Value(K::String, "added_data_files_count"),     Value(K::Number, "2") } };
+    auto m = procedureMetrics(r);
+    CHECK(m.size() == 3);
+    CHECK(m["rewritten_data_files_count"] == 5);
+    CHECK(m["removed_delete_files_count"] == 0);
+    CHECK(m["added_data_files_count"] == 2);
+
+    // Large values keep their precision.
+    r.rows = { { Value(K::String, "deleted_bytes"), Value(K::Number, "9007199254740993") } };
+    CHECK(procedureMetrics(r).at("deleted_bytes") == 9007199254740993LL);
+
+    // No rows (expire_snapshots): empty.
+    r.rows.clear();
+    CHECK(procedureMetrics(r).empty());
+
+    // Other column order and extra columns.
+    QueryResult o;
+    o.columns = { { "x", "varchar" }, { "metric_value", "bigint" }, { "metric_name", "varchar" } };
+    o.rows    = { { Value(K::String, "-"), Value(K::Number, "7"), Value(K::String, "n") } };
+    CHECK(procedureMetrics(o).at("n") == 7);
+
+    // NULL names or values are skipped.
+    o.rows = { { Value(), Value(), Value(K::String, "a") },
+               { Value(), Value(K::Number, "1"), Value() },
+               { Value(), Value(K::Number, "2"), Value(K::String, "b") } };
+    m = procedureMetrics(o);
+    CHECK(m.size() == 1);
+    CHECK(m["b"] == 2);
+
+    // Any other result: empty.
+    QueryResult other;
+    other.columns = { { "rows", "bigint" } };
+    other.rows    = { { Value(K::Number, "3") } };
+    CHECK(procedureMetrics(other).empty());
+    CHECK(procedureMetrics(QueryResult{}).empty());
+
+    // A value that isn't an integer.
+    QueryResult bad;
+    bad.columns = { { "metric_name", "varchar" }, { "metric_value", "varchar" } };
+    bad.rows    = { { Value(K::String, "a"), Value(K::String, "abc") } };
+    CHECK_THROWS(ValueError, procedureMetrics(bad));
+}
+
+
+static void
+testVarcharMapParam()
+{
+    CHECK(varcharMapParam({}).literal() == "MAP(ARRAY[], ARRAY[])");
+    CHECK(varcharMapParam({ { "p", "x" } }).literal() == "MAP(ARRAY['p'], ARRAY['x'])");
+    CHECK(varcharMapParam({ { "b", "2" }, { "a", "1" } }).literal()
+          == "MAP(ARRAY['a', 'b'], ARRAY['1', '2'])");
+    CHECK(varcharMapParam({ { "it's", "o'k" } }).literal() == "MAP(ARRAY['it''s'], ARRAY['o''k'])");
+    CHECK(sqlLiteral(varcharMapParam({ { "k", "" } })) == "MAP(ARRAY['k'], ARRAY[''])");
+    CHECK_THROWS(std::invalid_argument, varcharMapParam({ { "k", "\xFF" } }));
+}
+
+
+static void
+testMaintenanceClient()
+{
+    namespace ice = trino::iceberg;
+
+    // Nothing listens on port 1: these must fail before a request.
+    Client c("http://127.0.0.1:1", "iceberg", "default");
+
+    CHECK_THROWS(std::invalid_argument, c.executeTableProcedure({ "t" }, "a b"));
+    CHECK_THROWS(std::invalid_argument, c.executeTableProcedure({ "t" }, "p", { { "x y", 1 } }));
+    CHECK_THROWS(std::invalid_argument, c.executeTableProcedure({}, "optimize"));
+    CHECK_THROWS(std::invalid_argument, ice::optimize(c, { "" }));
+    CHECK_THROWS(std::invalid_argument, ice::addFilesFromTable(c, { "t" }, "s", "h",
+                                                               { { { "p", "\xFF" } }, std::nullopt }));
+
+    // A valid statement is sent (and fails in transport).
+    CHECK_THROWS(trino::TrinoException, ice::optimizeManifests(c, { "t" }));
+
+    // Retention properties: the client's catalog, or the one given.
+    const auto & s = c.sessionProperties();
+
+    ice::setMinRetention(c, "0s");
+    CHECK(s.size() == 2);
+    CHECK(s.count("iceberg.expire_snapshots_min_retention") == 1);
+    CHECK(s.at("iceberg.expire_snapshots_min_retention") == "0s");
+    CHECK(s.at("iceberg.remove_orphan_files_min_retention") == "0s");
+
+    ice::setMinRetention(c, "1h", "lake");
+    CHECK(s.size() == 4);
+    CHECK(s.at("lake.expire_snapshots_min_retention") == "1h");
+    CHECK(s.at("lake.remove_orphan_files_min_retention") == "1h");
+
+    ice::resetMinRetention(c);
+    CHECK(s.size() == 2);
+    CHECK(s.count("iceberg.expire_snapshots_min_retention") == 0);
+    ice::resetMinRetention(c, "lake");
+    CHECK(s.empty());
+
+    CHECK_THROWS(std::invalid_argument, ice::setMinRetention(c, "1h", "bad catalog"));
+    CHECK(s.empty());
+
+    Client nocat("http://127.0.0.1:1", "", "");
+    CHECK_THROWS(std::invalid_argument, ice::setMinRetention(nocat, "1h"));
+    CHECK_THROWS(std::invalid_argument, ice::resetMinRetention(nocat));
+    ice::setMinRetention(nocat, "1h", "iceberg");
+    CHECK(nocat.sessionProperties().size() == 2);
+}
+
+
 // ----------------------------------------------------------------------
 
 int
@@ -1181,6 +1759,17 @@ main()
     testWrapExecuteImmediate();
     testMapImmediateLocation();
     testRemapImmediateError();
+    testUtf16Length();
+    testInsertHeader();
+    testInsertBuilderSql();
+    testInsertBuilderLimits();
+    testInsertBuilderLines();
+    testInsertException();
+    testInsertValidation();
+    testTableProcedureSql();
+    testProcedureMetrics();
+    testVarcharMapParam();
+    testMaintenanceClient();
 
     std::cout << (g_checks - g_failures) << "/" << g_checks << " checks passed\n";
     return g_failures == 0 ? 0 : 1;
