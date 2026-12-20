@@ -192,7 +192,7 @@ approach for millions of rows: write files to object storage, then run
 
 ### 5. Session control, timeouts, and cancellation
 
-**Status: implemented and verified** in 0.6.0. The integration checklist
+**Status: implemented and verified** in 0.6.1. The integration checklist
 ([design §7](docs/design-session-control.md#7-testing)) passed against
 Trino 484 (326/326 checks under ASan/UBSan; unit tests also under TSan).
 **Design doc:** [`design-session-control.md`](docs/design-session-control.md).
