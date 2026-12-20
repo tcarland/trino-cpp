@@ -94,9 +94,20 @@ used a cross join of `UNNEST(sequence(...))` that runs for minutes, with
 | `DELETE /v1/query/<unknown id>` | 204, so a `DELETE` alone doesn't confirm anything |
 | Response field `partialCancelUri` | present while running; cancels a stage, not the query (not used) |
 
-So cancelling is `DELETE <current nextUri>`. One more `GET` of the same URI
-tells whether the cancel won: it reports `USER_CANCELED`, or the statement's
-real outcome if it had already finished.
+So cancelling is `DELETE <current nextUri>`. Confirming it needs one more
+request, and it can't be a `GET` of the statement URI (found in live
+testing of step 3):
+
+| Action | Result |
+|---|---|
+| `GET` of a `nextUri` after the client aborted an in-flight `GET` of it | 500 `Expected token to equal next token`: the server had already answered, advanced its token, and rejects the repeat |
+| `GET /v1/query/<id>?pruned=true` | 200, about 50 KB of `QueryInfo`; top-level `state` (`FAILED`, `FINISHED`, `RUNNING`, ...) and `errorCode` `{"code":3,"name":"USER_CANCELED","type":"USER_ERROR"}` |
+| `GET /v1/query/<unknown id>` | 410 |
+
+So the cancel is confirmed through query info: poll
+`/v1/query/<id>?pruned=true` until the state is final. `FAILED` with
+`USER_CANCELED` means the cancel won; `FINISHED` or another failure is the
+statement's real outcome.
 
 ### 3.2 Timeouts and long polling
 
@@ -225,16 +236,22 @@ so every early exit is covered:
 |---|---|---|
 | `RowHandler` returns `false` | `DELETE <nextUri>`, best effort | normal return, as today |
 | Exception from the handler, `onBatch`, or a parse error | `DELETE`, best effort | the original exception |
-| `cancel()` | `DELETE`, then one `GET` to confirm (§3.1) | `CancelledException` |
+| `cancel()` | `DELETE`, then poll query info to confirm (§3.1) | `CancelledException` |
 | `queryTimeout` passed | same | `CancelledException`, reason `Timeout` |
 | Transport error after the retries | none (the server can't be reached) | `TrinoException`, as today |
 
 A best-effort `DELETE` uses a short timeout (the smaller of 5 s and
-`requestTimeout`) and ignores errors. The confirming `GET` uses the same
-limit. If it reports `USER_CANCELED`, the exception is `confirmed()`: the
-statement didn't complete. If it reports anything else (it had already
-finished), or fails, `confirmed()` is false: the statement may have
-completed.
+`requestTimeout`) and ignores errors. Confirming polls
+`GET /v1/query/<id>?pruned=true` every 100 ms within the same limit, until
+the state is final. If it reports `USER_CANCELED`, the exception is
+`confirmed()`: the statement didn't complete. If it reports anything else
+(it had already finished), fails, or runs out of time, `confirmed()` is
+false: the statement may have completed.
+
+Measured on the live server, `cancel()` from another thread returns from
+the blocked call in about 0.4–1.0 s, including the confirmation;
+`queryTimeout` 2 s threw after about 2010 ms. All were confirmed, and
+`system.runtime.queries` showed `FAILED USER_CANCELED`.
 
 ### 4.4 Retry policy
 
@@ -365,6 +382,16 @@ A cancel before the `POST` completes (e.g. during a 503 retry) sends
 nothing and throws with an empty `queryId()` and `confirmed() == true`
 (no query was created). A cancel that aborts the `POST` itself can't know
 whether a query was created; it throws with `confirmed() == false`.
+
+A cancel after the `POST` is confirmed with
+`detail::queryInfoCancelled(body)` (in `trino-protocol.cpp`, unit-tested):
+`true` for `FAILED`/`USER_CANCELED`, `false` for `FINISHED` or another
+failure, `nullopt` while the state isn't final.
+
+The cancel paths are tested against a local mock coordinator in
+`trino-protocol-test`, also under ThreadSanitizer. TSan needs address
+randomization off on this kernel: run it as
+`setarch -R build/bin/trino-protocol-test`.
 
 ### 5.3 `insert()`
 

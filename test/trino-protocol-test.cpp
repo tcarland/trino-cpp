@@ -12,6 +12,12 @@
 #include "trino-query.h"
 #include "trino-transport.h"
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -19,13 +25,17 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
+using trino::CancelledException;
 using trino::Column;
 using trino::Client;
 using trino::ClientOptions;
@@ -57,6 +67,7 @@ using trino::detail::isProcedureName;
 using trino::detail::mapImmediateLocation;
 using trino::detail::parsePage;
 using trino::detail::procedureMetrics;
+using trino::detail::queryInfoCancelled;
 using trino::detail::remapImmediateError;
 using trino::detail::stripTrailingSemicolon;
 using trino::detail::tableProcedureSql;
@@ -1630,6 +1641,39 @@ testTableProcedureSql()
 }
 
 
+/** queryInfoCancelled(): how a query ended, from GET /v1/query/<id>. **/
+static void
+testQueryInfoCancelled()
+{
+    std::optional<bool> s;
+
+    s = queryInfoCancelled(R"J({ "queryId": "q", "state": "FINISHED" })J");
+    CHECK(s && ! *s);
+
+    s = queryInfoCancelled(R"J({ "queryId": "q", "state": "FAILED",
+        "errorCode": { "code": 3, "name": "USER_CANCELED", "type": "USER_ERROR" } })J");
+    CHECK(s && *s);
+
+    s = queryInfoCancelled(R"J({ "queryId": "q", "state": "FAILED",
+        "errorCode": { "code": 1, "name": "SYNTAX_ERROR", "type": "USER_ERROR" } })J");
+    CHECK(s && ! *s);
+
+    // FAILED without an errorCode: some other failure.
+    s = queryInfoCancelled(R"J({ "state": "FAILED" })J");
+    CHECK(s && ! *s);
+
+    s = queryInfoCancelled(R"J({ "queryId": "q", "state": "RUNNING" })J");
+    CHECK(! s);
+    s = queryInfoCancelled(R"J({ "state": "FINISHING" })J");
+    CHECK(! s);
+
+    CHECK_THROWS(ProtocolException, queryInfoCancelled(R"J({ "queryId": "q" })J"));
+    CHECK_THROWS(ProtocolException, queryInfoCancelled("not json"));
+    CHECK_THROWS(ProtocolException, queryInfoCancelled("[1, 2]"));
+    CHECK_THROWS(ProtocolException, queryInfoCancelled(""));
+}
+
+
 static void
 testProcedureMetrics()
 {
@@ -2031,6 +2075,526 @@ testTransportRetries()
 }
 
 
+// ── Mock coordinator ───────────────────────────────────────────────────────────
+
+/** A minimal Trino coordinator on 127.0.0.1, one thread per connection,
+  * enough for the cancel paths (design §3.1):
+  *
+  *   POST /v1/statement   503 if postStatus is 503; an INSERT finishes at
+  *                        once; anything else is queued, nextUri .../1
+  *   GET  .../<id>/s/<n>  USER_CANCELED once cancelled; the final page
+  *                        after finishAfter GETs; otherwise held for
+  *                        holdMs, then nextUri .../<n+1>
+  *   DELETE .../<id>/...  marks <id> cancelled, 204
+  *   GET  /v1/query/<id>  FAILED/USER_CANCELED once cancelled, else RUNNING
+  *
+  * With withRows, every page has one integer column and one row.
+ **/
+class MockTrino {
+public:
+    std::atomic<int>   holdMs      { 0 };
+    std::atomic<int>   finishAfter { -1 };      // -1: never
+    std::atomic<bool>  withRows    { false };
+    std::atomic<int>   postStatus  { 200 };
+
+    MockTrino()
+    {
+        fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+
+        int one = 1;
+        ::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+
+        sockaddr_in addr {};
+        addr.sin_family      = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port        = 0;
+
+        socklen_t len = sizeof addr;
+        if ( ::bind(fd_, reinterpret_cast<sockaddr *>(&addr), sizeof addr) != 0
+             || ::listen(fd_, 16) != 0
+             || ::getsockname(fd_, reinterpret_cast<sockaddr *>(&addr), &len) != 0 )
+            throw std::runtime_error("MockTrino: can't listen on 127.0.0.1");
+
+        uri_      = "http://127.0.0.1:" + std::to_string(ntohs(addr.sin_port));
+        acceptor_ = std::thread([this] { acceptLoop(); });
+    }
+
+    ~MockTrino()
+    {
+        stop_ = true;
+        ::shutdown(fd_, SHUT_RDWR);
+        ::close(fd_);
+        acceptor_.join();
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        for ( auto & t : workers_ )
+            t.join();
+    }
+
+    const std::string &  uri() const { return uri_; }
+
+    /** "METHOD /path" of every request so far. **/
+    std::vector<std::string>
+    requests()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return requests_;
+    }
+
+    int
+    count ( const std::string & method )
+    {
+        int n = 0;
+        for ( const auto & r : requests() )
+            n += r.compare(0, method.size() + 1, method + " ") == 0;
+        return n;
+    }
+
+    void
+    clear()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        requests_.clear();
+    }
+
+private:
+    int                        fd_ = -1;
+    std::string                uri_;
+    std::atomic<bool>          stop_ { false };
+    std::thread                acceptor_;
+    std::mutex                 mutex_;
+    std::vector<std::thread>   workers_;
+    std::vector<std::string>   requests_;
+    std::set<std::string>      cancelled_;
+    int                        statements_ = 0;
+
+    bool
+    isCancelled ( const std::string & id )
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return cancelled_.count(id) != 0;
+    }
+
+    void
+    acceptLoop()
+    {
+        while ( ! stop_ )
+        {
+            const int conn = ::accept(fd_, nullptr, nullptr);
+            if ( conn < 0 )
+                return;
+
+            std::lock_guard<std::mutex> lock(mutex_);
+            workers_.emplace_back([this, conn] { serve(conn); });
+        }
+    }
+
+    void
+    serve ( int conn )
+    {
+        std::string in;
+        char        buf[4096];
+        size_t      end = std::string::npos;
+
+        while ( ( end = in.find("\r\n\r\n") ) == std::string::npos )
+        {
+            const ssize_t n = ::recv(conn, buf, sizeof buf, 0);
+            if ( n <= 0 ) { ::close(conn); return; }
+            in.append(buf, static_cast<size_t>(n));
+        }
+
+        size_t      length = 0;
+        const auto  cl     = in.find("Content-Length: ");
+        if ( cl != std::string::npos && cl < end )
+            length = std::stoul(in.substr(cl + 16));
+
+        while ( in.size() < end + 4 + length )
+        {
+            const ssize_t n = ::recv(conn, buf, sizeof buf, 0);
+            if ( n <= 0 ) { ::close(conn); return; }
+            in.append(buf, static_cast<size_t>(n));
+        }
+
+        const std::string line   = in.substr(0, in.find("\r\n"));
+        const std::string method = line.substr(0, line.find(' '));
+        const std::string path   = line.substr(method.size() + 1,
+                                               line.rfind(' ') - method.size() - 1);
+        const std::string out    = handle(method, path, in.substr(end + 4, length));
+
+        ::send(conn, out.data(), out.size(), MSG_NOSIGNAL);
+        ::close(conn);
+    }
+
+    static std::string
+    reply ( int status, const std::string & body )
+    {
+        const char * text = status == 200 ? "OK" : status == 204 ? "No Content" : "Error";
+        return "HTTP/1.1 " + std::to_string(status) + " " + text + "\r\n"
+               "Content-Type: application/json\r\n"
+               "Content-Length: " + std::to_string(body.size()) + "\r\n"
+               "Connection: close\r\n\r\n" + body;
+    }
+
+    std::string
+    page ( const std::string & id, int n, bool last )
+    {
+        std::string s = "{\"id\":\"" + id + "\"";
+        if ( ! last )
+            s += ",\"nextUri\":\"" + uri_ + "/v1/statement/executing/" + id + "/s/"
+                 + std::to_string(n + 1) + "\"";
+        if ( withRows )
+            s += ",\"columns\":[{\"name\":\"n\",\"type\":\"integer\"}],\"data\":[["
+                 + std::to_string(n) + "]]";
+        return s + ",\"stats\":{\"state\":\"" + ( last ? "FINISHED" : "RUNNING" ) + "\"}}";
+    }
+
+    static std::string
+    canceledPage ( const std::string & id )
+    {
+        return "{\"id\":\"" + id + "\",\"stats\":{\"state\":\"FAILED\"},\"error\":{"
+               "\"message\":\"Query was canceled\",\"errorCode\":3,"
+               "\"errorName\":\"USER_CANCELED\",\"errorType\":\"USER_ERROR\"}}";
+    }
+
+    std::string
+    handle ( const std::string & method, const std::string & path, const std::string & body )
+    {
+        std::string id;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            requests_.push_back(method + " " + path);
+            if ( method == "POST" && postStatus == 200 )
+                id = "q" + std::to_string(++statements_);
+        }
+
+        if ( method == "POST" )
+        {
+            if ( postStatus != 200 )
+                return reply(postStatus, "busy");
+            if ( body.compare(0, 6, "INSERT") == 0 )
+                return reply(200, "{\"id\":\"" + id + "\",\"updateType\":\"INSERT\","
+                                  "\"stats\":{\"state\":\"FINISHED\"}}");
+            return reply(200, "{\"id\":\"" + id + "\",\"nextUri\":\"" + uri_ +
+                              "/v1/statement/executing/" + id + "/s/1\","
+                              "\"stats\":{\"state\":\"QUEUED\"}}");
+        }
+
+        // /v1/query/<id>[?pruned=true]: QueryInfo, only state and errorCode.
+        const std::string infoPrefix = "/v1/query/";
+        if ( method == "GET" && path.compare(0, infoPrefix.size(), infoPrefix) == 0 )
+        {
+            id = path.substr(infoPrefix.size());
+            id = id.substr(0, id.find('?'));
+            if ( isCancelled(id) )
+                return reply(200, "{\"queryId\":\"" + id + "\",\"state\":\"FAILED\","
+                                  "\"errorCode\":{\"code\":3,\"name\":\"USER_CANCELED\","
+                                  "\"type\":\"USER_ERROR\"}}");
+            return reply(200, "{\"queryId\":\"" + id + "\",\"state\":\"RUNNING\"}");
+        }
+
+        // /v1/statement/executing/<id>/s/<n>
+        const std::string prefix = "/v1/statement/executing/";
+        const std::string rest   = path.substr(prefix.size());
+        id = rest.substr(0, rest.find('/'));
+        const int n = std::stoi(rest.substr(rest.rfind('/') + 1));
+
+        if ( method == "DELETE" )
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            cancelled_.insert(id);
+            return reply(204, "");
+        }
+
+        if ( isCancelled(id) )
+            return reply(200, canceledPage(id));
+
+        if ( finishAfter >= 0 && n > finishAfter )
+            return reply(200, page(id, n, true));
+
+        for ( int waited = 0; waited < holdMs; waited += 10 )
+        {
+            if ( isCancelled(id) )
+                return reply(200, canceledPage(id));
+            std::this_thread::sleep_for(10ms);
+        }
+        return reply(200, page(id, n, false));
+    }
+};
+
+
+/** Run `fn` on another thread after `delay`. **/
+class After {
+public:
+    After ( std::chrono::milliseconds delay, std::function<void ( )> fn )
+        : thread_([delay, fn] { std::this_thread::sleep_for(delay); fn(); })
+    {}
+    ~After() { thread_.join(); }
+
+private:
+    std::thread  thread_;
+};
+
+
+static std::chrono::milliseconds
+since ( std::chrono::steady_clock::time_point t0 )
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
+}
+
+
+static void
+testOperationScope()
+{
+    using trino::detail::Interrupt;
+    using trino::detail::OperationScope;
+    using trino::detail::OperationState;
+    using trino::detail::Stop;
+
+    OperationState state;
+    CHECK(state.active == 0);
+
+    {
+        OperationScope outer(state, 0ms);
+        const uint64_t id = state.active;
+        CHECK(id != 0);
+        CHECK(state.interrupt.check() == Stop::None);
+        CHECK(! state.interrupt.deadline);
+
+        {
+            // Nested: same operation; leaving it doesn't end the outer one.
+            OperationScope inner(state, 5s);
+            CHECK(state.active == id);
+            CHECK(! state.interrupt.deadline);
+        }
+        CHECK(state.active == id);
+
+        state.cancelRequested = id;
+        CHECK(state.interrupt.check() == Stop::Requested);
+    }
+    CHECK(state.active == 0);
+
+    // A cancel left over from an earlier operation doesn't touch the next.
+    {
+        OperationScope next(state, 0ms);
+        CHECK(state.interrupt.check() == Stop::None);
+    }
+
+    // Deadline.
+    {
+        OperationScope timed(state, 1ms);
+        CHECK(state.interrupt.deadline.has_value());
+        std::this_thread::sleep_for(5ms);
+        CHECK(state.interrupt.check() == Stop::Timeout);
+    }
+
+    // A default Interrupt never fires.
+    CHECK(Interrupt{}.check() == Stop::None);
+}
+
+
+/** The CancelledException thrown by `fn`, if any. **/
+template <typename Fn>
+static std::optional<CancelledException>
+cancelledBy ( Fn fn )
+{
+    try {
+        fn();
+    } catch ( const CancelledException & ex ) {
+        return ex;
+    } catch ( const std::exception & ex ) {
+        std::cerr << "  unexpected exception: " << ex.what() << "\n";
+    }
+    return std::nullopt;
+}
+
+
+static void
+testCancel()
+{
+    using Reason = CancelledException::Reason;
+    using Clock  = std::chrono::steady_clock;
+
+    MockTrino server;
+    Client    c(server.uri(), "c", "s");
+
+    // No operation running: no effect, now or on the next one.
+    c.cancel();
+    server.finishAfter = 2;
+    CHECK(c.execute("SELECT 1").queryId == "q1");
+    CHECK(server.count("DELETE") == 0);
+
+    // cancel() from another thread while a GET is held (long poll).
+    server.finishAfter = -1;
+    server.holdMs      = 10000;
+    server.clear();
+    {
+        auto   t0 = Clock::now();
+        After  later(300ms, [&c] { c.cancel(); });
+        auto   ex = cancelledBy([&] { c.execute("SELECT slow"); });
+
+        CHECK(ex && ex->reason() == Reason::Requested);
+        CHECK(ex && ex->queryId() == "q2");
+        CHECK(ex && ex->confirmed());
+        CHECK(ex && contains(ex->what(), "cancelled on the server"));
+        CHECK(since(t0) < 3s);
+        CHECK(server.count("DELETE") == 1);
+
+        // DELETE, then one GET of the query info to confirm.
+        const auto reqs = server.requests();
+        CHECK(reqs.size() >= 2 && reqs[reqs.size() - 2].compare(0, 7, "DELETE ") == 0);
+        CHECK(! reqs.empty() && reqs.back() == "GET /v1/query/q2?pruned=true");
+    }
+
+    // The client works normally afterwards.
+    server.holdMs      = 0;
+    server.finishAfter = 1;
+    CHECK(c.execute("SELECT 1").queryId == "q3");
+
+    // queryTimeout: precise, because the request timeout is cut to the
+    // time left.
+    ClientOptions timed;
+    timed.queryTimeout = 500ms;
+    c.setOptions(timed);
+    server.finishAfter = -1;
+    server.holdMs      = 10000;
+    server.clear();
+    {
+        auto t0 = Clock::now();
+        auto ex = cancelledBy([&] { c.query("SELECT slow"); });
+        auto ms = since(t0);
+
+        CHECK(ex && ex->reason() == Reason::Timeout);
+        CHECK(ex && ex->queryId() == "q4");
+        CHECK(ex && ex->confirmed());
+        CHECK(ex && contains(ex->what(), "queryTimeout"));
+        CHECK(ms >= 450ms);
+        CHECK(ms < 2s);
+        CHECK(server.count("DELETE") == 1);
+    }
+    c.setOptions(ClientOptions{});
+
+    // A RowHandler returning false: normal return; cancelled on the server.
+    server.holdMs      = 0;
+    server.finishAfter = -1;
+    server.withRows    = true;
+    server.clear();
+    {
+        int seen = 0;
+        auto r = c.query("SELECT n", [&seen] ( const std::vector<Column> &, const Row & ) {
+            return ++seen < 3;
+        });
+        CHECK(seen == 3);
+        CHECK(r.queryId == "q5");
+        CHECK(server.count("DELETE") == 1);
+    }
+
+    // An exception from the handler: passed through; cancelled too.
+    server.clear();
+    CHECK_THROWS(std::logic_error,
+                 c.query("SELECT n", [] ( const std::vector<Column> &, const Row & ) -> bool {
+                     throw std::logic_error("stop");
+                 }));
+    CHECK(server.count("DELETE") == 1);
+
+    // A finished statement sends no DELETE.
+    server.finishAfter = 1;
+    server.clear();
+    c.query("SELECT n");
+    CHECK(server.count("DELETE") == 0);
+    server.withRows = false;
+
+    // Cancelled during 503 retries: nothing was created or sent.
+    ClientOptions patient;
+    patient.retry.initialDelay = 50ms;
+    patient.retry.maxDelay     = 2s;
+    patient.retry.maxRetryTime = 30s;
+    c.setOptions(patient);
+    server.postStatus = 503;
+    server.clear();
+    {
+        auto   t0 = Clock::now();
+        After  later(400ms, [&c] { c.cancel(); });
+        auto   ex = cancelledBy([&] { c.execute("SELECT 1"); });
+
+        CHECK(ex && ex->reason() == Reason::Requested);
+        CHECK(ex && ex->queryId().empty());
+        CHECK(ex && ex->confirmed());
+        CHECK(since(t0) < 1500ms);
+        CHECK(server.count("POST") >= 2);
+        CHECK(server.count("DELETE") == 0);
+    }
+    server.postStatus = 200;
+    c.setOptions(ClientOptions{});
+
+    // A moved-from client can still be cancelled (no-op) and used.
+    Client moved(std::move(c));
+    c.cancel();                                                 // NOLINT(bugprone-use-after-move)
+    moved.cancel();
+    c = Client(server.uri(), "c", "s");
+    c.cancel();
+}
+
+
+static void
+testInsertCancel()
+{
+    MockTrino server;
+    Client    c(server.uri(), "c", "s");
+
+    InsertOptions o;
+    o.maxRows = 2;
+
+    // The source cancels while producing row 3; rows 0-1 committed in the
+    // first statement, rows 2-3 were never sent.
+    int  i = 0;
+    auto source = [&] ( Params & row ) {
+        if ( i == 3 )
+            c.cancel();
+        row = { i++ };
+        return i <= 10;
+    };
+
+    try {
+        c.insert({ "t" }, { "a" }, source, o);
+        CHECK(false);
+    } catch ( const InsertException & ex ) {
+        CHECK(ex.cancelled().has_value());
+        CHECK(ex.cancelled() && ex.cancelled()->reason() == CancelledException::Reason::Requested);
+        CHECK(ex.cancelled() && ex.cancelled()->confirmed());
+        CHECK(ex.rowsInserted() == 2);
+        CHECK(ex.result().statements == 1);
+        CHECK(ex.failedRow() == 2);
+        CHECK(ex.failedCount() == 0);
+        CHECK(! ex.outcomeUnknown());
+        CHECK(! ex.queryError());
+        CHECK(contains(ex.what(), "Operation cancelled"));
+    }
+    CHECK(server.count("POST") == 1);
+
+    // queryTimeout covers the whole insert, not each statement: rows come
+    // every 100 ms, so the first statement runs at ~300 ms and the second
+    // would at ~500 ms.
+    ClientOptions timed;
+    timed.queryTimeout = 450ms;
+    c.setOptions(timed);
+    i = 0;
+    auto slow = [&] ( Params & row ) {
+        std::this_thread::sleep_for(100ms);
+        row = { i++ };
+        return true;
+    };
+
+    try {
+        c.insert({ "t" }, { "a" }, slow, o);
+        CHECK(false);
+    } catch ( const InsertException & ex ) {
+        CHECK(ex.cancelled() && ex.cancelled()->reason() == CancelledException::Reason::Timeout);
+        CHECK(ex.rowsInserted() == 2);
+        CHECK(! ex.outcomeUnknown());
+    }
+}
+
+
 // ----------------------------------------------------------------------
 
 int
@@ -2076,6 +2640,7 @@ main()
     testInsertValidation();
     testTableProcedureSql();
     testProcedureMetrics();
+    testQueryInfoCancelled();
     testVarcharMapParam();
     testMaintenanceClient();
     testRetryable();
@@ -2083,6 +2648,9 @@ main()
     testClientOptions();
     testRequestHeaders();
     testTransportRetries();
+    testOperationScope();
+    testCancel();
+    testInsertCancel();
 
     std::cout << (g_checks - g_failures) << "/" << g_checks << " checks passed\n";
     return g_failures == 0 ? 0 : 1;

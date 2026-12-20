@@ -66,6 +66,34 @@ public:
 };
 
 
+/** An operation was stopped by Client::cancel() or by
+  * ClientOptions::queryTimeout. A running statement is cancelled on the
+  * server first.
+  *
+  *   queryId()    The statement that was stopped; empty if none had been
+  *                created yet.
+  *   confirmed()  The statement didn't complete: the server reported it
+  *                cancelled, or it was never sent. When false it may have
+  *                completed (it finished before the cancel arrived, or the
+  *                cancel interrupted its submission).
+ **/
+class CancelledException : public TrinoException {
+public:
+    enum class Reason { Requested, Timeout };
+
+    CancelledException ( Reason reason, const std::string & queryId, bool confirmed );
+
+    Reason               reason()    const { return reason_; }
+    const std::string &  queryId()   const { return queryId_; }
+    bool                 confirmed() const { return confirmed_; }
+
+private:
+    Reason       reason_;
+    std::string  queryId_;
+    bool         confirmed_;
+};
+
+
 /** A Value could not be converted to the requested C++ type. **/
 class ValueError : public TrinoException {
 public:
@@ -154,6 +182,8 @@ class Param;
 namespace detail {
 struct Page;
 struct HttpResponse;
+struct Interrupt;
+struct OperationState;
 class  Transport;
 
 /** MAP(ARRAY['k', ...], ARRAY['v', ...]): a map(varchar, varchar) literal,
@@ -314,16 +344,20 @@ using RowSource = std::function<bool ( Params & row )>;
   *   queryError()                The server's error, when there was one.
   *                               Its line() / column() refer to the
   *                               generated INSERT statement.
+  *   cancelled()                 Set when Client::cancel() or queryTimeout
+  *                               stopped the insert. failedCount() is 0
+  *                               if it stopped between statements.
  **/
 class InsertException : public TrinoException {
 public:
-    InsertException ( const std::string             & reason,
-                      InsertResult                    result,
-                      int64_t                         failedRow,
-                      int64_t                         failedCount,
-                      int64_t                         row,
-                      bool                            outcomeUnknown,
-                      std::optional<QueryException>   queryError = std::nullopt );
+    InsertException ( const std::string                  & reason,
+                      InsertResult                         result,
+                      int64_t                              failedRow,
+                      int64_t                              failedCount,
+                      int64_t                              row,
+                      bool                                 outcomeUnknown,
+                      std::optional<QueryException>        queryError = std::nullopt,
+                      std::optional<CancelledException>    cancelled  = std::nullopt );
 
     const InsertResult &  result()         const { return result_; }
     int64_t               rowsInserted()   const { return result_.rows; }
@@ -332,15 +366,17 @@ public:
     int64_t               row()            const { return row_; }
     bool                  outcomeUnknown() const { return outcomeUnknown_; }
 
-    const std::optional<QueryException> &  queryError() const { return queryError_; }
+    const std::optional<QueryException> &      queryError() const { return queryError_; }
+    const std::optional<CancelledException> &  cancelled()  const { return cancelled_; }
 
 private:
-    InsertResult                    result_;
-    int64_t                         failedRow_;
-    int64_t                         failedCount_;
-    int64_t                         row_;
-    bool                            outcomeUnknown_;
-    std::optional<QueryException>   queryError_;
+    InsertResult                        result_;
+    int64_t                             failedRow_;
+    int64_t                             failedCount_;
+    int64_t                             row_;
+    bool                                outcomeUnknown_;
+    std::optional<QueryException>       queryError_;
+    std::optional<CancelledException>   cancelled_;
 };
 
 
@@ -385,6 +421,14 @@ struct RetryPolicy {
 struct ClientOptions {
     std::chrono::milliseconds  connectTimeout { 10000 };  // 0: libcurl's default (300 s)
     std::chrono::milliseconds  requestTimeout { 60000 };  // one HTTP request; 0: none, else >= 2 s
+
+    /** Limit for one operation (query(), execute(), insert(), ...) as a
+      * whole, including queueing, paging and retries; 0: none. When it
+      * passes, the statement is cancelled and CancelledException (reason
+      * Timeout) is thrown. For a limit enforced by the server, set the
+      * query_max_run_time session property instead.
+     **/
+    std::chrono::milliseconds  queryTimeout   { 0 };
     RetryPolicy                retry;
 
     std::string                source = "trino-cpp";     // X-Trino-Source
@@ -409,7 +453,9 @@ struct ClientOptions {
   *   trino::Client client("http://localhost:8080", "tpch", "sf1");
   *   trino::QueryResult result = client.query("SELECT * FROM orders LIMIT 100");
   *
-  * The client is not thread-safe; create one instance per thread.
+  * The client is not thread-safe; create one instance per thread. The one
+  * exception is cancel(), which may be called from any thread or from a
+  * signal handler.
  **/
 class Client {
 public:
@@ -436,6 +482,11 @@ public:
      **/
     const ClientOptions &  options() const { return options_; }
     void                   setOptions ( ClientOptions options );
+
+    /** Stop the running operation, if any; see src/trino-query.cpp.
+      * Thread-safe and async-signal-safe.
+     **/
+    void  cancel() noexcept;
 
     QueryResult query     ( const std::string & sql );
     QueryResult query     ( const std::string & sql, const RowHandler & handler );
@@ -517,8 +568,9 @@ private:
     std::map<std::string, std::string>  session_;
     std::map<std::string, std::string>  prepared_;
 
-    ClientOptions                       options_;
-    std::unique_ptr<detail::Transport>  transport_;     // created on first request
+    ClientOptions                            options_;
+    std::unique_ptr<detail::Transport>       transport_;     // created on first request
+    std::unique_ptr<detail::OperationState>  operations_;    // what cancel() acts on
 
     // Called once per response page with the raw body and the parsed page.
     // Return false to stop paging.
@@ -528,9 +580,13 @@ private:
     void runQuery ( const std::string & sql, const Params & params,
                     bool withRows, const PageHandler & onPage );
 
-    detail::Transport &   transport   ( );
-    detail::HttpResponse  submitQuery ( const std::string & sql );
-    detail::HttpResponse  fetchNext   ( const std::string & nextUri );
+    detail::Transport &       transport   ( );
+    detail::OperationState &  operations  ( );
+    detail::HttpResponse      submitQuery ( const std::string & sql );
+    detail::HttpResponse      fetchNext   ( const std::string & nextUri );
+    bool                      stopQuery   ( const std::string & nextUri,
+                                            const std::string & queryId,
+                                            bool                confirm ) noexcept;
 };
 
 

@@ -91,5 +91,7 @@ struct Page {
 Page  parsePage ( const std::string & body, bool withRows = true );
 bool  applyPage ( QueryResult & result, Page & page, const RowHandler * handler );
 
+std::optional<bool>  queryInfoCancelled ( const std::string & body );
+
 } // namespace detail
 } // namespace trino

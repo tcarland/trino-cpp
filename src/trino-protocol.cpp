@@ -705,6 +705,41 @@ parsePage ( const std::string & body, bool withRows )
 }
 
 
+/** How a query ended, from a GET /v1/query/<id> body (QueryInfo; only the
+  * top-level "state" and "errorCode" are read, so ?pruned=true is enough).
+  *
+  * @return  true for FAILED with USER_CANCELED; false for FINISHED or any
+  *          other failure; nullopt while the query hasn't reached a final
+  *          state yet.
+  * @throws ProtocolException  for a body that isn't a QueryInfo object.
+ **/
+std::optional<bool>
+queryInfoCancelled ( const std::string & body )
+{
+    tcajson::JSON doc;
+
+    if ( ! doc.parse(body) || doc.getRootType() != tcajson::JSON_OBJECT )
+        throw ProtocolException("Trino query info is not a JSON object: " + snippet(body));
+
+    const JsonObject &  root  = doc.json();
+    const std::string   state = stringField(root, "state", "");
+
+    if ( state.empty() )
+        throw ProtocolException("Trino query info has no 'state': " + snippet(body));
+
+    if ( state == "FINISHED" )
+        return false;
+    if ( state != "FAILED" )
+        return std::nullopt;
+
+    const JsonType * code = root["errorCode"];
+    if ( ! isType(code, tcajson::JSON_OBJECT) )
+        return false;
+
+    return stringField(*static_cast<const JsonObject*>(code), "name", "errorCode.") == "USER_CANCELED";
+}
+
+
 /** Merge a parsed page into a result.
   *
   * Records the query ID, the columns (from the first page that has them) and

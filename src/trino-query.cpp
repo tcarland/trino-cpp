@@ -4,6 +4,7 @@
 
 #include <charconv>
 #include <limits>
+#include <thread>
 #include <utility>
 
 namespace trino {
@@ -65,7 +66,38 @@ QueryException::QueryException ( const std::string & message,
 {}
 
 
-// ── Value ──────────────────────────────────────────────────────────────────────
+// ── CancelledException ─────────────────────────────────────────────────────────────
+
+namespace {
+
+/** e.g. "Operation cancelled (query 2026..._abcde, cancelled on the server)" **/
+std::string
+cancelMessage ( CancelledException::Reason reason, const std::string & queryId, bool confirmed )
+{
+    std::string s = ( reason == CancelledException::Reason::Timeout )
+                  ? "Operation exceeded queryTimeout" : "Operation cancelled";
+
+    if ( queryId.empty() )
+        s += confirmed ? " (no statement was submitted)"
+                       : " (while submitting a statement; it may have run)";
+    else
+        s += " (query " + queryId + ( confirmed ? ", cancelled on the server)"
+                                                : "; it may have completed)" );
+    return s;
+}
+
+} // anonymous namespace
+
+
+CancelledException::CancelledException ( Reason reason, const std::string & queryId, bool confirmed )
+  : TrinoException(cancelMessage(reason, queryId, confirmed)),
+    reason_(reason),
+    queryId_(queryId),
+    confirmed_(confirmed)
+{}
+
+
+// ── Value ────────────────────────────────────────────────────────────────────────────
 
 Value::Value ( Kind kind, std::string text )
   : kind_(kind),
@@ -228,7 +260,8 @@ Client::Client ( std::string uri,    std::string catalog,
     schema_(std::move(schema)),
     user_(std::move(user)),
     password_(std::move(password)),
-    options_(std::move(options))
+    options_(std::move(options)),
+    operations_(std::make_unique<detail::OperationState>())
 {
     detail::validateOptions(options_);
 
@@ -260,6 +293,32 @@ Client::setOptions ( ClientOptions options )
     options_ = std::move(options);
 }
 
+
+/**
+  * Stop the running operation: query(), execute(), select(), selectAll(),
+  * insert(), executeTableProcedure() or an iceberg:: function. Safe to
+  * call from another thread or a signal handler; it only sets a flag.
+  *
+  * The running call notices within about a second (sooner while data is
+  * moving), cancels its statement on the server, and throws
+  * CancelledException (insert() throws InsertException with cancelled()
+  * set). With no operation running, cancel() has no effect; it never
+  * stops a later one. A nested call (insert() running execute()) is part
+  * of the outer operation.
+ **/
+void
+Client::cancel() noexcept
+{
+    detail::OperationState * const state = operations_.get();
+
+    if ( state == nullptr )
+        return;
+
+    const uint64_t active = state->active.load();
+    if ( active != 0 )
+        state->cancelRequested.store(active);
+}
+
 // ── Private transport helpers ─────────────────────────────────────────────────────────────────
 
 /** The client's libcurl handle, created on first use (a moved-from
@@ -271,6 +330,81 @@ Client::transport()
     if ( ! transport_ )
         transport_ = std::make_unique<detail::Transport>();
     return *transport_;
+}
+
+
+/** The cancel state, created on first use by a moved-from Client. **/
+detail::OperationState &
+Client::operations()
+{
+    if ( ! operations_ )
+        operations_ = std::make_unique<detail::OperationState>();
+    return *operations_;
+}
+
+
+/** Cancel a statement on the server with DELETE <nextUri>, best effort:
+  * errors are ignored, and the request has a short timeout (the smaller
+  * of 5 s and requestTimeout) and no retries.
+  *
+  * With `confirm` and a known `queryId`, poll GET /v1/query/<id>?pruned=true
+  * until the query reports a final state (design §3.1). The statement URI
+  * can't be used for this: if the cancel interrupted a GET the server had
+  * already answered, its token has moved on and a repeat is rejected
+  * (HTTP 500). All of it is bounded by the same limit.
+  *
+  * @return  true if the server reported it USER_CANCELED.
+ **/
+bool
+Client::stopQuery ( const std::string & nextUri, const std::string & queryId,
+                    bool confirm ) noexcept
+{
+    using std::chrono::milliseconds;
+    using Clock = std::chrono::steady_clock;
+
+    try {
+        ClientOptions quick = options_;
+        milliseconds  limit(5000);
+
+        if ( quick.requestTimeout > milliseconds(0) )
+            limit = std::min(limit, quick.requestTimeout);
+
+        quick.requestTimeout = limit;
+        if ( quick.connectTimeout == milliseconds(0) || quick.connectTimeout > limit )
+            quick.connectTimeout = limit;
+
+        const Clock::time_point giveUp = Clock::now() + limit;
+
+        detail::Request request;
+
+        request.method   = detail::Method::Delete;
+        request.url      = nextUri;
+        request.user     = user_;
+        request.password = password_;
+        request.headers.push_back("X-Trino-User: " + user_);
+
+        detail::send(transport(), request, quick, false);
+
+        if ( ! confirm || queryId.empty() )
+            return false;
+
+        request.method = detail::Method::Get;
+        request.url    = uri_ + "/v1/query/" + detail::urlEncode(queryId) + "?pruned=true";
+        request.headers.push_back("Accept: application/json");
+
+        while ( Clock::now() < giveUp )
+        {
+            const detail::HttpResponse response = detail::send(transport(), request, quick, false);
+
+            if ( const std::optional<bool> ended = detail::queryInfoCancelled(response.body) )
+                return *ended;
+
+            std::this_thread::sleep_for(milliseconds(100));
+        }
+    } catch ( ... ) {
+        // Best effort: the statement's fate stays unknown.
+    }
+    return false;
 }
 
 
@@ -307,7 +441,7 @@ Client::submitQuery ( const std::string & sql )
     for ( auto & header : detail::requestHeaders(options_) )
         request.headers.push_back(std::move(header));
 
-    return detail::send(transport(), request, options_, true);
+    return detail::send(transport(), request, options_, true, &operations().interrupt);
 }
  
 
@@ -327,7 +461,7 @@ Client::fetchNext ( const std::string & nextUri )
     request.headers.push_back("X-Trino-User: " + user_);
     request.headers.push_back("Accept: application/json");
 
-    return detail::send(transport(), request, options_, true);
+    return detail::send(transport(), request, options_, true, &operations().interrupt);
 }
 
 
@@ -345,6 +479,13 @@ Client::fetchNext ( const std::string & nextUri )
   * only once the statement has finished successfully; nothing is applied
   * if it fails or the handler stops early.
   *
+  * Leaving while the statement may still run (the handler returns false,
+  * or anything throws) cancels it on the server, best effort. cancel() and
+  * queryTimeout are checked between pages and during each request; the
+  * statement is then cancelled and confirmed (stopQuery()), and
+  * CancelledException is thrown. A transport failure sends nothing more:
+  * the server can't be reached.
+  *
   * @throws ProtocolException after a successful statement whose state
   *         change this client can't apply yet (START TRANSACTION,
   *         SET ROLE, ...). Supported changes from the same statement are
@@ -354,22 +495,56 @@ void
 Client::runQuery ( const std::string & sql, const Params & params,
                    bool withRows, const PageHandler & onPage )
 {
+    using Reason = CancelledException::Reason;
+
+    detail::OperationScope    scope(operations(), options_.queryTimeout);
+    const detail::Interrupt & interrupt = operations().interrupt;
+
+    auto reasonOf = [] ( detail::Stop stop ) {
+        return stop == detail::Stop::Timeout ? Reason::Timeout : Reason::Requested;
+    };
+
     const bool wrapped = ! params.empty();
 
     detail::SessionUpdate update;
-    detail::HttpResponse  response = submitQuery(wrapped
-                                                 ? detail::wrapExecuteImmediate(sql, params)
-                                                 : detail::stripTrailingSemicolon(sql));
+    detail::HttpResponse  response;
     std::string           queryId;
+
+    try {
+        response = submitQuery(wrapped ? detail::wrapExecuteImmediate(sql, params)
+                                       : detail::stripTrailingSemicolon(sql));
+    } catch ( const detail::Interrupted & ex ) {
+        // Not sent: no statement exists. Sent: there may be one, but its
+        // URI never arrived, so it can't be cancelled.
+        throw CancelledException(reasonOf(ex.reason), "", ! ex.requestSent);
+    }
+
+    // The URI of a statement that may still be running; cancelled on the
+    // server if this function leaves early.
+    std::string pending;
+
+    struct Abandon {
+        Client      & client;
+        std::string & uri;
+        ~Abandon() { if ( ! uri.empty() ) client.stopQuery(uri, "", false); }
+    } abandon { *this, pending };
+
+    auto cancelled = [&] ( detail::Stop stop ) {
+        const std::string uri = std::move(pending);
+        pending.clear();
+        return CancelledException(reasonOf(stop), queryId, stopQuery(uri, queryId, true));
+    };
 
     while ( true )
     {
         detail::Page page;
 
-        // Throws QueryException if the page reports a failed query.
+        // Throws QueryException if the page reports a failed query, which
+        // has then ended on the server.
         try {
             page = detail::parsePage(response.body, withRows);
         } catch ( const QueryException & ex ) {
+            pending.clear();
             if ( wrapped )
                 throw detail::remapImmediateError(ex, sql);
             throw;
@@ -377,6 +552,7 @@ Client::runQuery ( const std::string & sql, const Params & params,
 
         if ( ! page.queryId.empty() )
             queryId = page.queryId;
+        pending = page.nextUri;
 
         for ( const auto & line : response.headers )
             detail::applyHeader(update, line);
@@ -390,7 +566,17 @@ Client::runQuery ( const std::string & sql, const Params & params,
         if ( page.nextUri.empty() )
             break;
 
-        response = fetchNext(page.nextUri);
+        if ( const detail::Stop stop = interrupt.check(); stop != detail::Stop::None )
+            throw cancelled(stop);
+
+        try {
+            response = fetchNext(page.nextUri);
+        } catch ( const detail::Interrupted & ex ) {
+            throw cancelled(ex.reason);
+        } catch ( const TrinoException & ) {
+            pending.clear();
+            throw;
+        }
     }
 
     if ( update.empty() )
@@ -436,6 +622,7 @@ Client::runQuery ( const std::string & sql, const Params & params,
   * @return       Columns, rows, and update type/count when present.
   * @throws QueryException    if Trino reports that the query failed.
   * @throws ProtocolException if a response can't be understood.
+  * @throws CancelledException after cancel() or when queryTimeout passes.
   * @throws TrinoException    on transport or HTTP failure.
  **/
 QueryResult
@@ -449,9 +636,8 @@ Client::query ( const std::string & sql )
   * Execute a SQL statement and stream rows to a callback instead of
   * holding them in memory.
   *
-  * If the handler returns false, no further pages are fetched. The
-  * query is not cancelled on the server; Trino abandons it once the
-  * client stops polling.
+  * If the handler returns false, no further pages are fetched and the
+  * query is cancelled on the server (best effort).
   *
   * @return  Query metadata (queryId, columns, update type/count) with
   *          `rows` left empty.
@@ -554,6 +740,7 @@ Client::query ( const std::string & sql, std::initializer_list<Param> params,
   * @throws ProtocolException if a response can't be understood, or the
   *                           statement changes session state that this
   *                           client can't apply yet.
+  * @throws CancelledException after cancel() or when queryTimeout passes.
   * @throws TrinoException    on transport or HTTP failure.
  **/
 ExecuteResult
