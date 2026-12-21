@@ -113,9 +113,12 @@ target_link_libraries(trino-query PRIVATE tcajson::tcajson)
 
 # ── Executable: trinoquery ─────────────────────────────────────────────────
 
+# The CLI alone uses tcanetpp (StringUtils). libtcanetpp.a is a single
+# relocatable object, so it brings in its own needs: OpenSSL, threads, rt, dl.
 tcmake_add_executable(trinoquery
     SOURCES  src/trino-cli-main.cpp
     LIBS     trino-query
+    REQUIRES TCANETPP OPENSSL PTHREADS LIBRT LIBDL
 )
 
 # ── Tests (run with `make test`) ──────────────────────────────────────────────

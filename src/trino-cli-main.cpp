@@ -9,6 +9,7 @@ extern "C" {
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -19,6 +20,8 @@ extern "C" {
 #include <vector>
 
 #include <curl/curl.h>
+
+#include "util/StringUtils.h"
 
 
 static void
@@ -54,15 +57,31 @@ envValue ( const char * name )
 }
 
 
-/** The coordinator URI for TRINO_DOMAINNAME: "host" or "host:port" becomes
-  * https://host[:port]; a value with a scheme is used as-is.
+/** The coordinator URI for TRINO_DOMAINNAME. Surrounding whitespace is
+  * trimmed. A value starting with http:// or https:// (any case) is used
+  * as-is; otherwise "host" or "host:port" becomes https://host[:port].
+  *
+  * @return  the URI; empty if the value is blank or names another scheme.
  **/
 static std::string
 uriFromDomain ( const std::string & domain )
 {
-    if ( domain.find("://") != std::string::npos )
-        return domain;
-    return "https://" + domain;
+    using tcanetpp::StringUtils;
+
+    // Trim() reads out of bounds on an all-whitespace string.
+    if ( std::all_of(domain.begin(), domain.end(),
+                     [] ( unsigned char c ) { return std::isspace(c); }) )
+        return {};
+
+    const std::string value = StringUtils::Trim(domain);
+    const std::string lower = StringUtils::ToLowerCase(value);
+
+    if ( StringUtils::StartsWith(lower, "http") )
+        return value;
+    if ( StringUtils::IndexOf(value, "://") >= 0 )
+        return {};
+
+    return "https://" + value;
 }
 
 
@@ -286,10 +305,17 @@ main ( int argc, char * argv[] )
     }
 
     // -u and -U take precedence over TRINO_DOMAINNAME and TRINO_USER.
-    if ( uristr != nullptr && ::strnlen(uristr, maxstrlen) > 0 )
+    if ( uristr != nullptr && ::strnlen(uristr, maxstrlen) > 0 ) {
         uri = uristr;
-    else if ( const char * domain = envValue("TRINO_DOMAINNAME") )
+    } else if ( const char * domain = envValue("TRINO_DOMAINNAME") ) {
         uri = uriFromDomain(domain);
+        if ( uri.empty() ) {
+            std::cerr << "Error: invalid TRINO_DOMAINNAME '" << domain
+                      << "': expected host[:port] or an http(s):// URI\n";
+            ::free(uristr);
+            return EXIT_FAILURE;
+        }
+    }
     ::free(uristr);
 
     if ( uri.empty() ) {

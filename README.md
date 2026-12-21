@@ -18,6 +18,7 @@ a C++ application.
 | libcurl | any recent | `libcurl-dev` (Debian/Ubuntu) or `libcurl-devel` (RHEL/Fedora) |
 | tcajson | 2.8.0+ | Installed under `$TCMAKE_PREFIX` (`include/tcajson/`, `lib/`), or a built sibling checkout `../tcajson` |
 | tcmake | | Expected at `../tcmake` (or set `TCMAKE_HOME`) |
+| tcanetpp | | `trinoquery` CLI only (`StringUtils`): a built sibling checkout `../tcanetpp`, or `/usr/include/tcanetpp`. Its static library also needs OpenSSL. The `trino-query` library doesn't use it. |
 | Trino server | 418+ for parameters | Query parameters use `EXECUTE IMMEDIATE`; everything else works with older servers |
 
 `CMakeLists.txt` looks for `tcajson/JSON.h` and `libtcajson` under
@@ -97,7 +98,7 @@ password file must exist and be non-empty.
 
 | Variable | Used when | Value |
 |---|---|---|
-| `TRINO_DOMAINNAME` | `-u` isn't given | The coordinator's host, optionally with a port (`trino.example.com`, `trino.example.com:8443`); the CLI connects over `https://`. A value with a scheme (`http://localhost:8080`) is used as-is. |
+| `TRINO_DOMAINNAME` | `-u` isn't given | The coordinator's host, optionally with a port (`trino.example.com`, `trino.example.com:8443`); the CLI adds `https://`. A value already starting with `http://` or `https://` (any case) is used as-is. Surrounding whitespace is ignored; any other scheme is an error. |
 | `TRINO_USER` | `-U` isn't given | The user name; default `trino`. |
 
 Empty variables are ignored, and options always win:
