@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(trino-cpp
-    VERSION 0.6.2
+    VERSION 0.6.3
     LANGUAGES CXX
 )
 
@@ -114,7 +114,7 @@ target_link_libraries(trino-query PRIVATE tcajson::tcajson)
 # ── Executable: trinoquery ─────────────────────────────────────────────────
 
 tcmake_add_executable(trinoquery
-    SOURCES  src/main.cpp
+    SOURCES  src/trino-cli-main.cpp
     LIBS     trino-query
 )
 

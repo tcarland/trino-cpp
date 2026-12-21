@@ -113,7 +113,7 @@ parseTimeout ( const std::string & text )
 
 
 static std::string
-cellText ( const trino::Value & v )
+CellText ( const trino::Value & v )
 {
     return v.isNull() ? std::string("NULL") : v.text();
 }
@@ -121,7 +121,7 @@ cellText ( const trino::Value & v )
 
 /** Print a result as a bordered text table followed by a row count. **/
 static void
-printTable ( const trino::QueryResult & res )
+PrintTable ( const trino::QueryResult & res )
 {
     if ( res.updateType || res.columns.empty() )
     {
@@ -141,7 +141,7 @@ printTable ( const trino::QueryResult & res )
 
     for ( const auto & row : res.rows )
         for ( size_t i = 0; i < row.size() && i < widths.size(); ++i )
-            widths[i] = std::max(widths[i], cellText(row[i]).size());
+            widths[i] = std::max(widths[i], CellText(row[i]).size());
 
     std::string border = "+";
     for ( size_t w : widths )
@@ -166,7 +166,7 @@ printTable ( const trino::QueryResult & res )
     {
         cells.clear();
         for ( const auto & v : row )
-            cells.push_back(cellText(v));
+            cells.push_back(CellText(v));
         printLine(cells);
     }
 
@@ -255,9 +255,10 @@ main ( int argc, char * argv[] )
         return EXIT_FAILURE;
     }
 
-    const std::string catalog  = argv[optind];
-    const std::string schema   = argv[optind + 1];
+    const std::string catalog = argv[optind];
+    const std::string schema  = argv[optind + 1];
     std::string table;
+    
     if ( !customQuery.has_value() ) {
         table = argv[optind + 2];
     }
@@ -299,7 +300,8 @@ main ( int argc, char * argv[] )
     }
 
     std::optional<int> limit;
-    if ( !customQuery.has_value() && argc - optind >= 4 ) {
+    if ( !customQuery.has_value() && argc - optind >= 4 )
+    {
         try {
             const int n = std::stoi(argv[optind + 3]);
             if (n <= 0) throw std::invalid_argument("must be a positive integer");
@@ -315,7 +317,8 @@ main ( int argc, char * argv[] )
     curl_global_init(CURL_GLOBAL_DEFAULT);
 
     int exitCode = EXIT_SUCCESS;
-    try {
+    try
+    {
         trino::ClientOptions options;
         options.source       = "trinoquery";
         options.queryTimeout = timeout;
@@ -337,7 +340,7 @@ main ( int argc, char * argv[] )
                 if ( limit.has_value() )
                     sql += " LIMIT " + std::to_string(*limit);
             }
-            printTable(client.query(sql));
+            PrintTable(client.query(sql));
         }
     } catch ( const trino::QueryException & ex ) {
         std::cerr << "Query failed: " << ex.what() << '\n';

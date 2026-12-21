@@ -240,7 +240,7 @@ QueryResult::columnIndex ( const std::string & name ) const
 
 // ── Client ────────────────────────────────────────────────────────────────────
 
-const std::string Client::Version = "0.6.2";
+const std::string Client::Version = "0.6.3";
 
 /**
   * @param uri      Base URI of the Trino coordinator, e.g. "http://host:8080".
