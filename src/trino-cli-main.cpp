@@ -29,7 +29,8 @@ usage ( const char * prog )
         << "       " << prog << " [-u:U:P:t:j] -q <query> <catalog> <schema>\n"
         << "  -h | --help              :  Show usage info and exit. \n"
         << "  -u | --uri     <uri>     :  Trino coordinator base URI  (e.g. http://localhost:8080)\n"
-        << "  -U | --user    <name>    :  Username for basic authentication. Default: trino\n"
+        << "                              Default: https://$TRINO_DOMAINNAME\n"
+        << "  -U | --user    <name>    :  Username for basic authentication. Default: $TRINO_USER, else trino\n"
         << "  -P | --pwfile  <file>    :  Path to file containing the password. Default: .trino_password\n"
         << "  -q | --query   <stmt>    :  Execute custom SQL query instead of SELECT * FROM <table>\n"
         << "  -t | --timeout <seconds> :  Cancel the query if it runs longer than this. Default: none\n"
@@ -42,6 +43,27 @@ usage ( const char * prog )
 }
 
 static int maxstrlen = 1024;
+
+
+/** An environment variable's value, or null when it's unset or empty. **/
+static const char *
+envValue ( const char * name )
+{
+    const char * value = ::getenv(name);
+    return ( value != nullptr && *value != '\0' ) ? value : nullptr;
+}
+
+
+/** The coordinator URI for TRINO_DOMAINNAME: "host" or "host:port" becomes
+  * https://host[:port]; a value with a scheme is used as-is.
+ **/
+static std::string
+uriFromDomain ( const std::string & domain )
+{
+    if ( domain.find("://") != std::string::npos )
+        return domain;
+    return "https://" + domain;
+}
 
 
 // ── Ctrl-C ──────────────────────────────────────────────────────────────────────────
@@ -263,18 +285,23 @@ main ( int argc, char * argv[] )
         table = argv[optind + 2];
     }
 
-    if ( uristr != nullptr && ::strnlen(uristr, maxstrlen) > 0 ) {
+    // -u and -U take precedence over TRINO_DOMAINNAME and TRINO_USER.
+    if ( uristr != nullptr && ::strnlen(uristr, maxstrlen) > 0 )
         uri = uristr;
-        ::free(uristr);
-    } else {
-        std::cerr << "Trino URI is a required parameter" << std::endl;
+    else if ( const char * domain = envValue("TRINO_DOMAINNAME") )
+        uri = uriFromDomain(domain);
+    ::free(uristr);
+
+    if ( uri.empty() ) {
+        std::cerr << "Trino URI is a required parameter: use -u or set TRINO_DOMAINNAME" << std::endl;
         return EXIT_FAILURE;
     }
 
-    if ( userstr != nullptr && ::strnlen(userstr, maxstrlen) > 0 ) {
+    if ( userstr != nullptr && ::strnlen(userstr, maxstrlen) > 0 )
         user = userstr;
-        ::free(userstr);
-    }
+    else if ( const char * envUser = envValue("TRINO_USER") )
+        user = envUser;
+    ::free(userstr);
 
     if ( pwfile != nullptr && ::strnlen(pwfile, maxstrlen) > 0 ) {
         pwf = pwfile;

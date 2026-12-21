@@ -77,7 +77,8 @@ Usage: ./build/bin/trinoquery [-u:U:P:t:j] <catalog> <schema> <table> [limit]
        ./build/bin/trinoquery [-u:U:P:t:j] -q <query> <catalog> <schema>
   -h | --help              :  Show usage info and exit.
   -u | --uri     <uri>     :  Trino coordinator base URI  (e.g. http://localhost:8080)
-  -U | --user    <name>    :  Username for basic authentication. Default: trino
+                              Default: https://$TRINO_DOMAINNAME
+  -U | --user    <name>    :  Username for basic authentication. Default: $TRINO_USER, else trino
   -P | --pwfile  <file>    :  Path to file containing the password. Default: .trino_password
   -q | --query   <stmt>    :  Execute custom SQL query instead of SELECT * FROM <table>
   -t | --timeout <seconds> :  Cancel the query if it runs longer than this. Default: none
@@ -91,7 +92,22 @@ Usage: ./build/bin/trinoquery [-u:U:P:t:j] <catalog> <schema> <table> [limit]
 
 ### Examples
 
-`-u` is required. The password file must exist and be non-empty.
+A coordinator is required: pass `-u`, or set `TRINO_DOMAINNAME`. The
+password file must exist and be non-empty.
+
+| Variable | Used when | Value |
+|---|---|---|
+| `TRINO_DOMAINNAME` | `-u` isn't given | The coordinator's host, optionally with a port (`trino.example.com`, `trino.example.com:8443`); the CLI connects over `https://`. A value with a scheme (`http://localhost:8080`) is used as-is. |
+| `TRINO_USER` | `-U` isn't given | The user name; default `trino`. |
+
+Empty variables are ignored, and options always win:
+
+```bash
+export TRINO_DOMAINNAME=trino.example.com
+export TRINO_USER=myuser
+./build/bin/trinoquery tpch tiny nation 5                 # https://trino.example.com as myuser
+./build/bin/trinoquery -U admin tpch tiny nation 5        # same server, as admin
+```
 
 First, create a password file:
 
