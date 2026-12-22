@@ -18,6 +18,7 @@ a C++ application.
 | libcurl | any recent | `libcurl-dev` (Debian/Ubuntu) or `libcurl-devel` (RHEL/Fedora) |
 | tcajson | 2.8.0+ | Installed under `$TCMAKE_PREFIX` (`include/tcajson/`, `lib/`), or a built sibling checkout `../tcajson` |
 | tcmake | | Expected at `../tcmake` (or set `TCMAKE_HOME`) |
+| tcanetpp | | `trinoquery` CLI only (`StringUtils`): a built sibling checkout `../tcanetpp`, or `/usr/include/tcanetpp`. Its static library also needs OpenSSL. The `trino-query` library doesn't use it. |
 | Trino server | 418+ for parameters | Query parameters use `EXECUTE IMMEDIATE`; everything else works with older servers |
 
 `CMakeLists.txt` looks for `tcajson/JSON.h` and `libtcajson` under
@@ -77,7 +78,8 @@ Usage: ./build/bin/trinoquery [-u:U:P:t:j] <catalog> <schema> <table> [limit]
        ./build/bin/trinoquery [-u:U:P:t:j] -q <query> <catalog> <schema>
   -h | --help              :  Show usage info and exit.
   -u | --uri     <uri>     :  Trino coordinator base URI  (e.g. http://localhost:8080)
-  -U | --user    <name>    :  Username for basic authentication. Default: trino
+                              Default: https://$TRINO_DOMAINNAME
+  -U | --user    <name>    :  Username for basic authentication. Default: $TRINO_USER, else trino
   -P | --pwfile  <file>    :  Path to file containing the password. Default: .trino_password
   -q | --query   <stmt>    :  Execute custom SQL query instead of SELECT * FROM <table>
   -t | --timeout <seconds> :  Cancel the query if it runs longer than this. Default: none
@@ -91,7 +93,22 @@ Usage: ./build/bin/trinoquery [-u:U:P:t:j] <catalog> <schema> <table> [limit]
 
 ### Examples
 
-`-u` is required. The password file must exist and be non-empty.
+A coordinator is required: pass `-u`, or set `TRINO_DOMAINNAME`. The
+password file must exist and be non-empty.
+
+| Variable | Used when | Value |
+|---|---|---|
+| `TRINO_DOMAINNAME` | `-u` isn't given | The coordinator's host, optionally with a port (`trino.example.com`, `trino.example.com:8443`); the CLI adds `https://`. A value already starting with `http://` or `https://` (any case) is used as-is. Surrounding whitespace is ignored; any other scheme is an error. |
+| `TRINO_USER` | `-U` isn't given | The user name; default `trino`. |
+
+Empty variables are ignored, and options always win:
+
+```bash
+export TRINO_DOMAINNAME=trino.example.com
+export TRINO_USER=myuser
+./build/bin/trinoquery tpch tiny nation 5                 # https://trino.example.com as myuser
+./build/bin/trinoquery -U admin tpch tiny nation 5        # same server, as admin
+```
 
 First, create a password file:
 
